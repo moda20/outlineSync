@@ -1,0 +1,54 @@
+# outlineSync as a container. Copy this file to docker-compose.yml in the root of a clone, beside
+# the Dockerfile it builds, with a config.yaml and a .env file (copy .env.example) next to it, then
+# start it with:
+#
+#   docker compose up -d --build
+#
+# To run the published image instead, the copy can live in any folder — see the image: comment
+# below. Two settings decide whether webhooks arrive:
+#   - config.yaml sets server.host to 0.0.0.0, so the port is reachable from outside the container.
+#   - The port is published on the host's loopback address below. An Outline server on another
+#     machine needs the host's LAN address there instead.
+
+services:
+  outlinesync:
+    # Run the published image — ghcr.io/moda20/outlinesync, built for every release tag: delete the
+    # build: . line and change the image: line below to ghcr.io/moda20/outlinesync:0.1.0 (or :latest);
+    # docker compose up -d then needs no --build. To build from the repository instead, keep the
+    # lines below as they are.
+    build: .
+    image: outlinesync:local
+    #image: ghcr.io/moda20/outlinesync:latest
+    init: true
+    restart: unless-stopped
+    ports:
+      # "<host address>:<host port>:<container port>". The container port stays 48127: the image's
+      # health check probes it. Change the host side only, e.g. "192.168.1.10:48127:48127".
+      - "127.0.0.1:48127:48127"
+    environment:
+      # ":?" makes compose stop with a message when a secret is missing. It reads both from a .env
+      # file next to this file, or from the shell.
+      OUTLINE_API_KEY: ${OUTLINE_API_KEY:?set OUTLINE_API_KEY in the .env file}
+      OUTLINE_WEBHOOK_SECRET: ${OUTLINE_WEBHOOK_SECRET:?set OUTLINE_WEBHOOK_SECRET in the .env file}
+      OUTLINESYNC_CONFIG: /config/config.yaml
+    volumes:
+      # Paths inside config.yaml are container paths: the files it syncs go under /data.
+      - ./config.yaml:/config/config.yaml:ro
+      - outlinesync-data:/data
+      # Only needed with "log.destination: file" in config.yaml; logs go to stdout otherwise.
+      # - ./logs:/logs
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  outlinesync-data:

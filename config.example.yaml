@@ -1,0 +1,119 @@
+# outlineSync configuration.
+#
+# Copy this file to config.yaml, adjust it, then check it with:
+#
+#   outline-sync validate
+#
+# Secrets never go in this file. A value that is nothing but a reference, like
+# the two below, is replaced by the environment variable of that name. Put the
+# variables in a .env file next to this file (see .env.example) or export them
+# before starting.
+
+server:
+  # Address the webhook receiver listens on. Keep 127.0.0.1 unless another
+  # machine must reach this one: Outline's server has to POST here, so for a
+  # self-hosted Outline on another machine use this machine's LAN address.
+  # 0.0.0.0 (every interface) is only right inside a container; the address
+  # for Outline is then given to "webhook register --url" instead (DOCKER.md).
+  host: 127.0.0.1
+
+  # Port of the webhook receiver, from 1 to 65535.
+  port: 48127
+
+  # Required, at least 20 characters. The signing secret of the Outline webhook.
+  # Outline fills one in (ol_whs_ followed by random characters) when the
+  # webhook is created. Every delivery is rejected unless it is signed with it.
+  webhookSecret: ${OUTLINE_WEBHOOK_SECRET}
+
+  # How old a signed delivery may be, in milliseconds. Protects against a
+  # captured delivery being replayed later. At least 1000.
+  signatureMaxAgeMs: 300000
+
+outline:
+  # The Outline instance to read from: its address only, without "/api", a
+  # query string or a fragment. Leave the line out for Outline Cloud
+  # (https://app.getoutline.com). For a self-hosted instance use its address,
+  # as below. It can also come from a variable that is always set:
+  #   baseUrl: ${OUTLINE_BASE_URL}   (an empty or missing variable is an error).
+  baseUrl: https://outline.example.com
+
+  # Required, at least 20 characters. An API key, created under
+  # Settings > API & Apps. A read-only key is enough to sync documents.
+  # It only sees the collections its user can open.
+  apiKey: ${OUTLINE_API_KEY}
+
+sync:
+  # Folder that receives the markdown files. A relative path counts from the
+  # folder the app is started in. In a container it must be under /data, which
+  # is the only folder that survives a new image: e.g.  rootDir: /data/docs
+  rootDir: ./docs
+
+  # How often the local files are compared with Outline and repaired, in
+  # seconds. Webhooks can be missed; this catches what they missed. 0 turns it
+  # off. At most 86400 (one day).
+  reconcileIntervalSeconds: 300
+
+  # true writes "# <document title>" as the first line of every file. The
+  # markdown coming from Outline never contains the title.
+  includeTitleHeading: true
+
+  # How long to wait after the last change to a document before writing it,
+  # in milliseconds. Collaborative editing sends many updates in a row.
+  debounceMs: 1500
+
+  # What to sync. Each entry is one document or one whole collection.
+  # The same document or collection may appear only once.
+  targets:
+    # A single document.
+    - kind: document
+      collection: Personal # name, urlId or id of its collection
+      document: Agents.md # title, urlId or id of the document
+      # Optional. Where the document is written, relative to rootDir.
+      # Use "/" between folders. Absolute paths and ".." are rejected.
+      path: Personal/Agents.md
+
+    # Every document of a collection, present and future.
+    - kind: collection
+      collection: Personal # name, urlId or id of the collection
+      # Optional subfolder for the collection, relative to rootDir.
+      # Leave it out to use the collection's name.
+      # path: Personal
+
+  deletion:
+    # true also deletes the local file when the document is deleted or
+    # archived in Outline. Keep false unless a copy must be kept no matter what.
+    propagate: false
+
+  conflict:
+    # What happens to a local file that changed since the last sync.
+    #   overwrite: replace it with the Outline version
+    #   skip:      leave it alone and report the conflict in the log
+    mode: overwrite
+
+storage:
+  # Where the SQLite database is kept. "auto" uses the platform's folder for
+  # application data. In a container that is /data.
+  sqlitePath: auto
+
+log:
+  # One of trace, debug, info, warn, error, fatal.
+  level: info
+
+  # Folder for the log files. "auto" uses the platform's log folder. In a
+  # container logs go to stdout instead unless destination is set to file.
+  dir: auto
+
+  # Size of one log file before it rotates. A whole number followed by k, m or g.
+  maxSize: 10m
+
+  # How many rotated files to keep besides the active one, from 1 to 100.
+  keepFiles: 5
+
+  # "file" writes to <dir>/app.log. "stdout" prints to standard output.
+  #
+  # In a container, set this to stdout unless a folder is mounted at /logs:
+  # the container's log driver then collects the output (the app would write
+  # into /logs/app.log inside the container, which disappears with it).
+  # Without this line the app itself chooses: a file on a normal system,
+  # standard output in a container.
+  destination: file

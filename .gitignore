@@ -1,0 +1,34 @@
+# Dependencies
+node_modules/
+
+# Dev-only
+.tmp/
+.idea/
+
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+
+# Local working copy of the example config (Development section of the README)
+/config.yaml
+
+# Local sync output (test target)
+docs/
+
+# Local state / databases / logs
+data/
+logs/
+*.log
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+
+# Build output
+dist/
+build/
+menubar/build/
+
+# OS / editor noise
+.DS_Store

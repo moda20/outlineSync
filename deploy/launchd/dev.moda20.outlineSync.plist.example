@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Starts outlineSync at login and restarts it when it stops. Adapted from the launchd.plist
+  manual page (man launchd.plist).
+
+  Before use, replace USER with your account name in every path, then:
+    mkdir -p ~/Library/LaunchAgents
+    cp dev.moda20.outlineSync.plist ~/Library/LaunchAgents/
+    launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.moda20.outlineSync.plist
+
+  Stop and remove it with:
+    launchctl bootout "gui/$(id -u)/dev.moda20.outlineSync"
+
+  The example runs the built bundle with Node from Homebrew (on an Intel Mac, the node binary is
+  /usr/local/bin/node; an npm or Homebrew install of the app puts an "outline-sync" command on
+  the PATH instead, which needs no node path here). Build the bundle first with
+  "bun scripts/build.ts", or install from the repository folder.
+
+  Secrets: keep them in the .env file of the project folder. The app reads it from its working
+  folder at start, so nothing secret is in this file.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.moda20.outlineSync</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/Users/USER/outlineSync/dist/index.js</string>
+    <string>start</string>
+  </array>
+
+  <!-- The folder that holds config.yaml and .env. Relative paths in config.yaml count from here. -->
+  <key>WorkingDirectory</key>
+  <string>/Users/USER/outlineSync</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <!-- Start at load (and at login); start again whenever the app stops. -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <!-- Wait this many seconds between restarts, so a crash does not loop at full speed. -->
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <!-- The app writes its own rotated log (~/Library/Logs/outlineSync); these only catch what it
+       prints before its log is open, and why launchd itself refused to start it. -->
+  <key>StandardOutPath</key>
+  <string>/tmp/outlineSync.launchd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/outlineSync.launchd.err.log</string>
+</dict>
+</plist>

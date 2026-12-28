@@ -1,0 +1,49 @@
+{
+  "name": "outline-sync-cli",
+  "version": "0.1.0",
+  "description": "Sync Outline documents to local markdown files",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.15.0",
+    "bun": ">=1.4.0"
+  },
+  "bin": {
+    "outline-sync": "dist/index.js"
+  },
+  "scripts": {
+    "build": "bun scripts/build.ts",
+    "test": "bun run build && bun test",
+    "typecheck": "tsc --noEmit",
+    "start": "bun src/index.ts",
+    "prepack": "bun run build"
+  },
+  "files": [
+    "dist/index.js",
+    "dist/menubar/main.swift",
+    "README.md",
+    "LICENSE",
+    "config.example.yaml",
+    ".env.example"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/moda20/outlineSync.git"
+  },
+  "author": "Moda20",
+  "keywords": [
+    "outline",
+    "markdown",
+    "sync",
+    "cli",
+    "webhook"
+  ],
+  "devDependencies": {
+    "commander": "15.1.0",
+    "pino": "10.4.0",
+    "yaml": "2.9.1",
+    "zod": "4.6.7",
+    "bun-types": "1.4.5",
+    "typescript": "7.1.2"
+  }
+}

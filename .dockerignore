@@ -1,0 +1,9 @@
+# Nothing enters the build context unless it is listed below with "!". The image is built from
+# five paths only, so node_modules, .env files, .tmp, tests, the synced docs, data, logs and
+# build output stay out, as does anything added to the folder later.
+*
+!package.json
+!bun.lock
+!src
+!scripts
+!config.example.yaml

@@ -1,0 +1,47 @@
+# outlineSync as a systemd user service: it starts with the user's session, or at boot once
+# lingering is enabled, and is restarted when it stops with a failure.
+#
+# Install (replace nothing: %h is the home folder of the user it runs as):
+#   mkdir -p ~/.config/systemd/user
+#   cp outlineSync.service.example ~/.config/systemd/user/outlineSync.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now outlineSync.service
+#   loginctl enable-linger "$USER"     # keeps it running after logout, if that is wanted
+#
+# Logs of the service itself: journalctl --user -u outlineSync.service
+# The app's own log: ~/.local/state/outlineSync/log/app.log
+
+[Unit]
+Description=outlineSync: keeps local markdown files in step with Outline
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The folder that holds config.yaml. Relative paths in config.yaml count from here.
+WorkingDirectory=%h/outlineSync
+# Secrets, one KEY=value line each, in a file only you can read (chmod 600):
+#   OUTLINE_API_KEY=...
+#   OUTLINE_WEBHOOK_SECRET=...
+# The leading "-" lets the service start without the file, for a .env in the folder above.
+EnvironmentFile=-%h/.config/outlineSync/env
+ExecStart=/usr/bin/node %h/outlineSync/dist/index.js start
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+NoNewPrivileges=yes
+
+# With ProtectSystem=strict, every folder the app writes to must be listed, or its writes fail.
+# Run "node dist/index.js doctor" once first: it creates the folders below. Each path must exist
+# when the service starts, or systemd refuses to start it (status 226/NAMESPACE).
+ProtectSystem=strict
+# Two paths, separated by a space. The first is the synced files: the folder that sync.rootDir in
+# config.yaml names, relative to WorkingDirectory. The default there is ./docs, so %h/outlineSync/docs;
+# change it together with sync.rootDir. The second is the database folder (storage.sqlitePath "auto").
+ReadWritePaths=%h/outlineSync/docs %h/.local/share/outlineSync
+# ~/.local/state/outlineSync, where the log is written (log.dir "auto"); systemd creates it.
+StateDirectory=outlineSync
+
+[Install]
+WantedBy=default.target

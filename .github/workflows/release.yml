@@ -1,0 +1,333 @@
+name: release
+
+# A pushed version tag is a release; it is the only trigger, so no branch or pull request can reach
+# a job that holds a write permission. The token is the workflow's own short-lived one, every
+# action is pinned to a full commit SHA, and the actions' default caches are switched off, so a
+# release build starts from the same lockfile a fresh clone would.
+#
+# Three jobs run per tag, verify first, so nothing is published before the version has passed the
+# full gate. verify runs the guards, the test suite, the packaging and the bundle extracted
+# from the tarball under Node, and publishes nothing — it only uploads the tarball it
+# validated as an artifact.
+# publish-image, which needs verify, builds the repository Dockerfile for linux/amd64 and
+# linux/arm64 and pushes it to the GitHub Container Registry as the version tag and, when this
+# tag is the newest one, as latest; it also refuses to finish while the package is private, so
+# the first release fails once until the one-time visibility setting is flipped. release, which
+# needs both, downloads the exact artifact verify validated and creates the GitHub release whose
+# Docker line points at the freshly pushed image — a re-run of the release job alone re-downloads
+# the same tarball instead of building a new one with a different sha256.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+# One release at a time: two version tags pushed together would otherwise race on the registry's
+# latest tag.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+
+      - name: Refuse tags that are not released versions
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::the tag '${TAG}' is not a released version: a release tag looks like v0.1.0, exactly v<major>.<minor>.<patch>"
+            exit 1
+          fi
+          VERSION="$(node -p 'require("./package.json").version')"
+          if [ "${TAG}" != "v${VERSION}" ]; then
+            echo "::error::the tag '${TAG}' does not match package.json's version '${VERSION}': bump package.json and the formula's url first, then tag"
+            exit 1
+          fi
+          if ! grep -q "releases/download/v${VERSION}/" deploy/homebrew/Formula/outline-sync-cli.rb; then
+            echo "::error::the formula's url is not at v${VERSION}: bump package.json and the formula's url first, then tag"
+            exit 1
+          fi
+          if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); const [, needMajor, needMinor] = /^>=(\d+)\.(\d+)/.exec(require("./package.json").engines.node).map(Number); if (major < needMajor || (major === needMajor && minor < needMinor)) process.exit(1)'; then
+            echo "::error::the runner's Node $(node -p 'process.versions.node') is below package.json's engines.node floor ($(node -p 'require("./package.json").engines.node')): the tests that run the bundle under Node would silently skip"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build and run the test suite
+        run: npm test
+
+      - name: Package the release tarball
+        run: bun scripts/release.ts
+
+      - name: Run the extracted tarball the way a user would
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p 'require("./package.json").version')"
+          FOLDER="outline-sync-cli-v${VERSION}"
+          LAYOUT="$(mktemp -d)"
+          tar -xzf "dist/${FOLDER}.tar.gz" -C "${LAYOUT}"
+          OUTPUT="$(node "${LAYOUT}/${FOLDER}/dist/index.js" version)"
+          if [ "${OUTPUT}" != "${VERSION}" ]; then
+            echo "::error::the bundle extracted from the release tarball printed '${OUTPUT}' where '${VERSION}' was expected"
+            exit 1
+          fi
+
+      # The artifact is the exact tarball the step above validated; the release job downloads it
+      # instead of rebuilding, so its sha256 cannot move on a re-run. A workflow can be re-run for
+      # 30 days while artifacts are kept for 90 by default: a repository setting below 30 days
+      # would make a late re-run fail at the download step instead.
+      - name: Upload the tarball the step above validated
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: release-tarball
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-image:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out the tag with the full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          # The build step compares this tag against the newest tag, so every tag must be visible
+          # to git here.
+          fetch-depth: 0
+
+      - name: Refuse tags that are not released versions
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::the tag '${TAG}' is not a released version: a release tag looks like v0.1.0, exactly v<major>.<minor>.<patch>"
+            exit 1
+          fi
+          VERSION="$(jq -r .version package.json)"
+          if [ "${TAG}" != "v${VERSION}" ]; then
+            echo "::error::the tag '${TAG}' does not match package.json's version '${VERSION}': bump package.json and the formula's url first, then tag"
+            exit 1
+          fi
+          if ! grep -q "releases/download/v${VERSION}/" deploy/homebrew/Formula/outline-sync-cli.rb; then
+            echo "::error::the formula's url is not at v${VERSION}: bump package.json and the formula's url first, then tag"
+            exit 1
+          fi
+
+      # The runtime stage's RUN steps execute under the target platform, so the arm64 build needs
+      # its emulation; the build stage runs on BUILDPLATFORM and stays native.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
+        with:
+          platforms: linux/amd64,linux/arm64
+
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      - name: Log in, build and push both platforms
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/$(printf %s "${GITHUB_REPOSITORY}" | tr "[:upper:]" "[:lower:]")"
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${GITHUB_REF_NAME#v}"
+          printf %s "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          # latest points at the newest version tag only, so re-running an older tag's workflow
+          # leaves latest where it is.
+          NEWEST="$(git tag --list 'v[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)"
+          TAGS=(-t "${IMAGE}:${VERSION}")
+          if [ "${TAG}" = "${NEWEST}" ]; then
+            TAGS+=(-t "${IMAGE}:latest")
+          else
+            echo "::notice::${TAG} is not the newest tag (${NEWEST}); latest is left alone"
+          fi
+          # Pushing a tag that already exists in the registry REPLACES it: a pull of either tag
+          # always serves the fresh build. Hard-deleting the replaced manifest needs a PAT with
+          # delete:packages — deliberately not used — so the previous build lingers as an
+          # untagged manifest, still reachable by digest; purge it by hand in the package
+          # settings if desired.
+          docker buildx build --platform linux/amd64,linux/arm64 "${TAGS[@]}" --push .
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
+
+      # The release body tells every user to `docker pull` this tag, so the release must not
+      # finish while the image is private. The job token cannot flip a package's visibility —
+      # GitHub exposes no API for it — so the one-time settings action is enforced here instead:
+      # this step asks ghcr.io for an anonymous pull token, which is granted only for a public
+      # package, with no credentials of any kind.
+      - name: Refuse to finish while the image is private
+        run: |
+          set -euo pipefail
+          PACKAGE="$(printf %s "${GITHUB_REPOSITORY}" | tr "[:upper:]" "[:lower:]")"
+          STATUS="$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" "https://ghcr.io/token?scope=repository:${PACKAGE}:pull&service=ghcr.io" || true)"
+          if [ "${STATUS}" = "200" ]; then
+            exit 0
+          fi
+          if [ "${STATUS}" = "403" ]; then
+            echo "::error::ghcr.io/${PACKAGE} is not publicly pullable. Make it public once — the package page (https://github.com/${GITHUB_REPOSITORY_OWNER}?tab=packages) → Package settings → Danger Zone → Change visibility → Public — and every future release passes this check."
+            exit 1
+          fi
+          if [ "${STATUS}" = "000" ]; then
+            echo "::error::could not reach ghcr.io for the anonymous pull-token check; re-run the job"
+            exit 1
+          fi
+          echo "::error::the anonymous pull-token check for ghcr.io/${PACKAGE} returned the unexpected status '${STATUS}' rather than 200 or 403"
+          exit 1
+
+  release:
+    needs: [verify, publish-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the tag with the full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Refuse tags that are not released versions
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::the tag '${TAG}' is not a released version: a release tag looks like v0.1.0, exactly v<major>.<minor>.<patch>"
+            exit 1
+          fi
+          VERSION="$(jq -r .version package.json)"
+          if [ "${TAG}" != "v${VERSION}" ]; then
+            echo "::error::the tag '${TAG}' does not match package.json's version '${VERSION}': bump package.json and the formula's url first, then tag"
+            exit 1
+          fi
+
+      - name: Download the tarball the verify job validated
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: release-tarball
+          path: dist
+
+      # The release body is this workflow's own — the artifact's sha256 and the changelog since
+      # the previous version tag — so it is rendered here and handed to the release action below.
+      - name: Write the release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          REPO="${GITHUB_REPOSITORY}"
+          IMAGE="ghcr.io/$(printf %s "${REPO}" | tr "[:upper:]" "[:lower:]")"
+          NAME="outline-sync-cli-v${VERSION}"
+          TARBALL="dist/${NAME}.tar.gz"
+          SHA256="$(sha256sum "${TARBALL}" | cut -d' ' -f1)"
+
+          # The tarball is not reproducible, so a rebuild has a new sha256: warn loudly when the
+          # asset a published formula may point at is about to change under it. The old hash is
+          # read from the body's sha256 line only; only a missing release skips the check — any
+          # other failure stops the job instead of updating a release it could not read.
+          ERR="$(mktemp)"
+          if EXISTING="$(gh release view "${TAG}" --json body 2>"${ERR}")"; then
+            OLD="$(jq -r .body <<<"${EXISTING}" | grep 'for the Homebrew formula' | grep -oE '[0-9a-f]{64}' | head -n 1 || true)"
+            if [ -n "${OLD}" ] && [ "${OLD}" != "${SHA256}" ]; then
+              echo "::warning::the tarball was rebuilt: its sha256 moved from ${OLD} to ${SHA256}; re-pin deploy/homebrew/Formula/outline-sync-cli.rb"
+            fi
+          elif grep -qiE "not found|404" "${ERR}"; then
+            : # the first run for this tag has no release to compare with
+          else
+            echo "::error::could not check the existing release for ${TAG}: $(tr "\n" " " <"${ERR}")"
+            exit 1
+          fi
+          rm -f "${ERR}"
+
+          PREV="$(git describe --abbrev=0 --tags --exclude='*-*' --match 'v[0-9]*' "${TAG}^" 2>/dev/null || true)"
+          CHANGES="$(mktemp)"
+          LOG="$(mktemp)"
+          if [ -n "${PREV}" ]; then
+            git log --format='- %s' "${PREV}..${TAG}" > "${LOG}"
+            TOTAL="$(wc -l < "${LOG}")"
+            head -n 200 "${LOG}" > "${CHANGES}"
+            if [ "${TOTAL}" -gt 200 ]; then
+              MORE="$((TOTAL - 200))"
+              echo "" >> "${CHANGES}"
+              echo "...and ${MORE} more — see the full changes link below" >> "${CHANGES}"
+            fi
+            echo "" >> "${CHANGES}"
+            echo "Full changes: [${PREV}...${TAG}](https://github.com/${REPO}/compare/${PREV}...${TAG})" >> "${CHANGES}"
+          else
+            echo "- Initial release." > "${CHANGES}"
+          fi
+
+          BODY="$(mktemp)"
+          {
+            echo "## What's new"
+            echo ""
+            cat "${CHANGES}"
+            echo ""
+            echo "## Install"
+            echo ""
+            echo "[README — Quick start](https://github.com/${REPO}/blob/${TAG}/README.md#quick-start)"
+            echo ""
+            echo "Docker: \`docker pull ${IMAGE}:${VERSION}\` (or \`${IMAGE}:latest\`), or build it from the repository's Dockerfile — see [DOCKER.md](https://github.com/${REPO}/blob/${TAG}/DOCKER.md)."
+            echo ""
+            echo "## sha256"
+            echo ""
+            echo "\`${SHA256}\` — the sha256 of \`${NAME}.tar.gz\`, for the Homebrew formula."
+          } > "${BODY}"
+
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "body=${BODY}" >> "${GITHUB_OUTPUT}"
+
+      # ncipollo/release-action handles a re-run the way this workflow needs: allowUpdates edits
+      # the existing release instead of failing, and removeArtifacts clears everything an older
+      # run left behind, so the release always ends with exactly the two files below. On the
+      # update path the new notes land before the assets are swapped, so a failure in between
+      # leaves the release briefly without files; a re-run restores them, and the sha256 check
+      # above is what keeps the artifact glob from missing.
+      - name: Create the GitHub release
+        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd  # v1.21.0
+        with:
+          allowUpdates: true
+          removeArtifacts: true
+          artifactErrorsFailBuild: true
+          tag: ${{ github.ref_name }}
+          name: outline-sync-cli ${{ steps.notes.outputs.version }}
+          bodyFile: ${{ steps.notes.outputs.body }}
+          artifacts: |
+            dist/*.tar.gz
+            README.md
