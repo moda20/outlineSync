@@ -19,12 +19,12 @@ class OutlineSyncCli < Formula
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "MIT"
 
-  depends_on "node"
-
   livecheck do
     url :stable
     regex(/^v?(\d+(?:\.\d+)+)$/i)
   end
+
+  depends_on "node"
 
   def install
     libexec.install "dist/index.js"
