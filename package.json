@@ -1,6 +1,6 @@
 {
   "name": "outline-sync-cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Sync Outline documents to local markdown files",
   "license": "MIT",
   "type": "module",
@@ -21,6 +21,7 @@
   "files": [
     "dist/index.js",
     "dist/menubar/main.swift",
+    "dist/systemd/outlineSync.service.example",
     "README.md",
     "LICENSE",
     "config.example.yaml",

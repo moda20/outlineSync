@@ -1,11 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, test } from "bun:test";
-import { defaultMenubarEnvironment, defaultSourceFile, installMenubar, BUNDLE_NAME, EXECUTABLE_NAME, launchAgentPlist, LAUNCH_AGENT_LABEL, menubarPaths, spawnRunner, uninstallMenubar, type MenubarEnvironment, type ProcessRunner } from "../../src/app/menubar";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { defaultMenubarEnvironment, defaultSourceFile, installMenubar, BUNDLE_NAME, EXECUTABLE_NAME, launchAgentPlist, DAEMON_AGENT_LABEL, LAUNCH_AGENT_LABEL, menubarPaths, spawnRunner, uninstallMenubar, type MenubarEnvironment, type ProcessRunner } from "../../src/app/menubar";
 import { loadConfig } from "../../src/config/loader";
-import { ENV_WITH_SECRETS, FAKE_KEY, FAKE_SECRET, MINIMAL_YAML, useTempDirs, writeConfig } from "../helpers";
+import { ENV_WITH_SECRETS, FAKE_KEY, FAKE_SECRET, MINIMAL_YAML, TEST_TMP_ROOT, useTempDirs, writeConfig } from "../helpers";
 
-const MAC: MenubarEnvironment = { platform: "darwin", home: "/Users/tester", uid: 501, env: {} };
+const INTERPRETER = "/opt/homebrew/bin/node";
+const ENTRY = "/Users/tester/outlineSync/dist/index.js";
+const MAC: MenubarEnvironment = { platform: "darwin", home: "/Users/tester", uid: 501, env: {}, interpreter: INTERPRETER, entry: ENTRY };
 // The real tools exist only on a Mac: GitHub's Linux runners ship a Swift that cannot target macOS and have no codesign or plutil, so a swiftc on PATH alone is not enough.
 const macToolchain = process.platform === "darwin" && spawnRunner(["swiftc", "--version"]).code === 0;
 
@@ -44,7 +46,7 @@ describe("menubar install with the real compiler", () => {
     const { bundle, plist } = menubarPaths(MAC, dest);
     expect(bundle).toBe(path.join(dest, BUNDLE_NAME));
     const executable = path.join(bundle, "Contents", "MacOS", EXECUTABLE_NAME);
-    expect(fs.readdirSync(dest).sort()).toEqual([BUNDLE_NAME, `${LAUNCH_AGENT_LABEL}.plist`]);
+    expect(fs.readdirSync(dest).sort()).toEqual([BUNDLE_NAME, `${LAUNCH_AGENT_LABEL}.plist`, `${DAEMON_AGENT_LABEL}.plist`]);
     expect(fs.readdirSync(path.join(bundle, "Contents")).sort()).toEqual(["Info.plist", "MacOS", "_CodeSignature"]);
     const binary = fs.readFileSync(executable);
     expect(binary.length).toBeGreaterThan(50_000);
@@ -79,16 +81,20 @@ describe("menubar install with the real compiler", () => {
 
     const statusFile = path.join(dir, "status.json");
     const none = path.join(dir, "none.json");
-    const check = (status: Record<string, unknown>, safeConfig = none): string[] => {
+    const check = (status: Record<string, unknown>, safeConfig = none, env: Record<string, string> = {}): string[] => {
       fs.writeFileSync(statusFile, JSON.stringify(status));
-      const result = Bun.spawnSync([executable, "--check"], { env: { OUTLINESYNC_STATUS: statusFile, OUTLINESYNC_SAFE_CONFIG: safeConfig }, stdout: "pipe" });
+      const result = Bun.spawnSync([executable, "--check"], { env: { OUTLINESYNC_STATUS: statusFile, OUTLINESYNC_SAFE_CONFIG: safeConfig, ...env }, stdout: "pipe" });
       expect(result.exitCode).toBe(0);
       return result.stdout.toString().split("\n");
     };
     const now = new Date().toISOString();
     const nowMs = Date.now();
     const at = (statusAt: string) => ({ state: "stopped", pid: 1, lastSync: { at: statusAt, trigger: "manual" }, docs: 12, collections: 2, logFile: null });
-    expect(check(at(now))).toEqual(["state=stopped", "title=outlineSync is stopped", "detail=last sync just now", "documents=12", "collections=2", `last_sync=${now}`, "log=", `config=${none} missing`, ""]);
+    expect(check(at(now))).toEqual(["state=stopped", "title=outlineSync is stopped", "detail=last sync just now", "documents=12", "collections=2", `last_sync=${now}`, "log=", `config=${none} missing`, "daemon=none", "autostart=unknown", ""]);
+    // The daemon lines name the agent only when the environment hands its label over. A label
+    // missing from launchd's disabled list is not disabled, so the login state reads as on.
+    const label = "dev.moda20.outlineSync.not-an-agent";
+    expect(check(at(now), none, { OUTLINESYNC_DAEMON_LABEL: label })).toEqual(["state=stopped", "title=outlineSync is stopped", "detail=last sync just now", "documents=12", "collections=2", `last_sync=${now}`, "log=", `config=${none} missing`, `daemon=${label}`, "autostart=enabled", ""]);
 
     // The helper reads the timestamps the app really writes, with fractional seconds.
     const beat = (heartbeatAt: string, pid = process.pid) => ({ state: "running", pid, startedAt: now, heartbeatAt, lastSync: { at: now, trigger: "manual" }, docs: 12, collections: 2, logFile: null });
@@ -116,6 +122,91 @@ describe("menubar install with the real compiler", () => {
     expect(uninstallMenubar(loaded, again.io, { dest }, { environment: MAC, run: tools.run })).toBe(0);
     expect(again.out()).toBe("Menu bar helper is not installed; nothing to remove\n");
   }, 60_000);
+});
+
+describe("menubar daemon actions with the real compiler", () => {
+  const tmp = useTempDirs();
+  // The binary is built once for the whole group, so it lives outside the per-test directories.
+  const buildDir = fs.mkdtempSync(path.join(TEST_TMP_ROOT, "menubar-actions-"));
+  let executable = "";
+  const children: Bun.NullSubprocess[] = [];
+
+  beforeAll(() => {
+    if (!macToolchain) return;
+    executable = path.join(buildDir, EXECUTABLE_NAME);
+    const compiled = spawnRunner(["swiftc", "-O", "-swift-version", "6", "-target", `${process.arch === "x64" ? "x86_64" : "arm64"}-apple-macos13.0`, defaultSourceFile, "-o", executable]);
+    expect(compiled.code).toBe(0);
+  });
+
+  afterAll(() => {
+    fs.rmSync(buildDir, { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    for (const child of children) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // it exited on its own already
+      }
+    }
+    children.length = 0;
+  });
+
+  const spawnDaemon = (): Bun.NullSubprocess => {
+    const child = Bun.spawn(["sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    children.push(child);
+    return child;
+  };
+
+  const writeRunningStatus = (dir: string, pid: number): string => {
+    const now = new Date().toISOString();
+    const statusFile = path.join(dir, "status.json");
+    fs.writeFileSync(statusFile, JSON.stringify({ state: "running", pid, startedAt: now, heartbeatAt: now }));
+    return statusFile;
+  };
+
+  const runAction = (action: string, env: Record<string, string>): { code: number; out: string } => {
+    const result = Bun.spawnSync([executable, "--action", action], { env, stdout: "pipe", stderr: "pipe" });
+    return { code: result.exitCode ?? -1, out: result.stdout.toString().trim() };
+  };
+
+  test("sync tells the daemon to sync now, and the process the status file named dies from SIGUSR1", async () => {
+    if (!macToolchain) return;
+    const daemon = spawnDaemon();
+    const result = runAction("sync", { OUTLINESYNC_STATUS: writeRunningStatus(tmp("sync"), daemon.pid) });
+    expect([result.code, result.out]).toEqual([0, "result=ok"]);
+    await daemon.exited;
+    expect(daemon.signalCode).toBe("SIGUSR1");
+  }, 20_000);
+
+  test("sync without a status file says the daemon is not running and fails", () => {
+    if (!macToolchain) return;
+    const result = runAction("sync", { OUTLINESYNC_STATUS: path.join(tmp("sync-none"), "status.json") });
+    expect([result.code, result.out]).toEqual([1, "result=failed error=the daemon is not running"]);
+  });
+
+  test("stop tells the daemon to stop, and the process the status file named dies from SIGTERM", async () => {
+    if (!macToolchain) return;
+    const daemon = spawnDaemon();
+    const result = runAction("stop", { OUTLINESYNC_STATUS: writeRunningStatus(tmp("stop"), daemon.pid) });
+    expect([result.code, result.out]).toEqual([0, "result=ok"]);
+    await daemon.exited;
+    expect(daemon.signalCode).toBe("SIGTERM");
+  }, 20_000);
+
+  test("start with a label launchd has no agent for fails", () => {
+    if (!macToolchain) return;
+    const result = runAction("start", { OUTLINESYNC_STATUS: path.join(tmp("start"), "status.json"), OUTLINESYNC_DAEMON_LABEL: "dev.moda20.outlineSync.no-such" });
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^result=failed error=/);
+  });
+
+  test("an action with an unknown name is refused", () => {
+    if (!macToolchain) return;
+    const result = runAction("reboot", { OUTLINESYNC_STATUS: path.join(tmp("unknown"), "status.json") });
+    expect([result.code, result.out]).toEqual([1, "result=failed error=unknown action"]);
+  });
 });
 
 describe("menubar without a compiler", () => {
@@ -166,7 +257,7 @@ describe("menubar without a compiler", () => {
     expect(fs.readdirSync(path.join(dir, "b"))).toEqual([]);
   });
 
-  test("without --dest the agent file goes to LaunchAgents and launchd is asked to load it", () => {
+  test("without --dest both agent files go to LaunchAgents and launchd is asked to load them, the daemon last", () => {
     const dir = tmp("agent");
     const loaded = setup(dir);
     const out = capture();
@@ -175,15 +266,64 @@ describe("menubar without a compiler", () => {
     const run = recording(scripted({ version: { code: 0, stdout: "Apple Swift version 6.1.2 (x)" }, swiftc: { code: 0, stdout: '{"target":{"unversionedTriple":"x86_64-apple-macos"}}' } }));
     expect(installMenubar(loaded, out.io, {}, { environment: { ...MAC, home: dir, env: { OUTLINESYNC_MENUBAR_DIR: dir } }, run })).toBe(0);
     expect(out.out()).toContain(`  app       ${path.join(dir, BUNDLE_NAME)}\n`);
-    expect(out.out()).toContain(`  agent     ${path.join(dir, "Library", "LaunchAgents", `${LAUNCH_AGENT_LABEL}.plist`)}\n`);
+    const agents = path.join(dir, "Library", "LaunchAgents");
+    const helperPlist = path.join(agents, `${LAUNCH_AGENT_LABEL}.plist`);
+    const daemonFile = path.join(agents, `${DAEMON_AGENT_LABEL}.plist`);
+    expect(out.out()).toContain(`  agent     ${helperPlist}\n`);
     expect(out.out()).toContain("  launchd   loaded; it starts now and at login\n");
-    expect(calls.at(-2)).toEqual(["launchctl", "bootout", `gui/501/${LAUNCH_AGENT_LABEL}`]);
-    expect(calls.at(-1)).toEqual(["launchctl", "bootstrap", "gui/501", path.join(dir, "Library", "LaunchAgents", `${LAUNCH_AGENT_LABEL}.plist`)]);
+    expect(out.out()).toContain(`  daemon    ${daemonFile}\n`);
+    expect(out.out()).toContain("  daemon    loaded; starts now and at login\n");
+    expect(calls.filter((command) => command[0] === "launchctl")).toEqual([
+      ["launchctl", "bootout", `gui/501/${LAUNCH_AGENT_LABEL}`],
+      ["launchctl", "bootstrap", "gui/501", helperPlist],
+      ["launchctl", "print", `gui/501/${DAEMON_AGENT_LABEL}`],
+      ["launchctl", "bootout", `gui/501/${DAEMON_AGENT_LABEL}`],
+      ["launchctl", "bootstrap", "gui/501", daemonFile],
+    ]);
+
+    const daemon = fs.readFileSync(daemonFile, "utf8");
+    expect(daemon).toContain(`<key>Label</key><string>${DAEMON_AGENT_LABEL}</string>`);
+    expect(daemon).toContain(
+      `  <key>ProgramArguments</key>\n  <array>\n    <string>${INTERPRETER}</string>\n    <string>${ENTRY}</string>\n    <string>start</string>\n    <string>--config</string>\n    <string>${loaded.configPath}</string>\n  </array>\n`,
+    );
+    expect(daemon).toContain(`<key>WorkingDirectory</key><string>${dir}</string>`);
+    expect(daemon).toContain("<key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>");
+    expect(daemon).toContain("<key>RunAtLoad</key><true/>");
+    expect(daemon).toContain("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>");
+    expect(daemon).toContain("<key>ThrottleInterval</key><integer>10</integer>");
+    expect(daemon).toContain(`<string>${path.join(dir, "Library", "Logs", "outlineSync.launchd.out.log")}</string>`);
+    expect(daemon).toContain(`<string>${path.join(dir, "Library", "Logs", "outlineSync.launchd.err.log")}</string>`);
+    expect(daemon).not.toContain("/tmp/");
+    expect(fs.readFileSync(helperPlist, "utf8")).toContain(`<key>OUTLINESYNC_DAEMON_LABEL</key><string>${DAEMON_AGENT_LABEL}</string>`);
 
     const failed = capture();
     const refusing = recording(scripted({ version: { code: 0, stdout: "Apple Swift version 6.1.2 (x)" }, launchctl: { code: 5, stderr: "Bootstrap failed: 5: Input/output error\n" } }));
     expect(installMenubar(loaded, failed.io, {}, { environment: { ...MAC, home: dir, env: { OUTLINESYNC_MENUBAR_DIR: dir } }, run: refusing })).toBe(0);
     expect(failed.out()).toContain("could not be loaded (Bootstrap failed: 5: Input/output error); log in again, or run: launchctl bootstrap gui/501 ");
+    expect(failed.out()).toContain("  daemon    could not be loaded (Bootstrap failed: 5: Input/output error); log in again, or run: launchctl bootstrap gui/501 ");
+    expect(fs.existsSync(path.join(dir, BUNDLE_NAME))).toBe(true);
+  });
+
+  test("a bootstrap that arrives while a bootout is still settling is retried", () => {
+    const dir = tmp("bootstrap-race");
+    const loaded = setup(dir);
+    const out = capture();
+    const calls: string[][] = [];
+    let bootstraps = 0;
+    const racing: ProcessRunner = (command) => {
+      calls.push([...command]);
+      if (command[0] === "swiftc" && command.includes("--version")) return { code: 0, stdout: "Apple Swift version 6.1.2 (x)", stderr: "" };
+      if (command[0] === "swiftc") return { code: 0, stdout: '{"target":{"unversionedTriple":"x86_64-apple-macos"}}', stderr: "" };
+      if (command[0] === "launchctl" && command[1] === "bootstrap") {
+        bootstraps += 1;
+        return bootstraps % 2 === 1 ? { code: 1, stdout: "", stderr: "Bootstrap failed: 5: Input/output error\n" } : { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    expect(installMenubar(loaded, out.io, {}, { environment: { ...MAC, home: dir, env: { OUTLINESYNC_MENUBAR_DIR: dir } }, run: racing })).toBe(0);
+    expect(out.out()).toContain("  launchd   loaded; it starts now and at login\n");
+    expect(out.out()).toContain("  daemon    loaded; starts now and at login\n");
+    expect(calls.filter((command) => command[1] === "bootstrap").length).toBe(4);
   });
 
   test("installing over an existing bundle replaces it whole and leaves nothing aside", () => {
@@ -197,23 +337,161 @@ describe("menubar without a compiler", () => {
     const second = capture();
     expect(installMenubar(loaded, second.io, { dest }, { environment: MAC, run })).toBe(0);
     expect(second.err()).toBe("");
-    expect(fs.readdirSync(dest).sort()).toEqual([BUNDLE_NAME, `${LAUNCH_AGENT_LABEL}.plist`]);
+    expect(fs.readdirSync(dest).sort()).toEqual([BUNDLE_NAME, `${LAUNCH_AGENT_LABEL}.plist`, `${DAEMON_AGENT_LABEL}.plist`]);
     expect(fs.existsSync(path.join(bundle, "Contents", "old-marker"))).toBe(false);
     expect(fs.existsSync(path.join(bundle, "Contents", "Info.plist"))).toBe(true);
+  });
+
+  test("--no-daemon leaves the background daemon out, and removes one an earlier install left behind", () => {
+    const dir = tmp("no-daemon");
+    const loaded = setup(dir);
+    const out = capture();
+    const calls: string[][] = [];
+    const recording = (inner: ProcessRunner): ProcessRunner => (command) => (calls.push([...command]), inner(command));
+    const run = recording(scripted({ version: { code: 0, stdout: "Apple Swift version 6.1.2 (x)" } }));
+    const environment = { ...MAC, home: dir, env: { OUTLINESYNC_MENUBAR_DIR: dir } };
+    expect(installMenubar(loaded, capture().io, {}, { environment, run })).toBe(0);
+    const daemonFile = path.join(dir, "Library", "LaunchAgents", `${DAEMON_AGENT_LABEL}.plist`);
+    expect(fs.existsSync(daemonFile)).toBe(true);
+
+    expect(installMenubar(loaded, out.io, { noDaemon: true }, { environment, run })).toBe(0);
+    expect(fs.existsSync(daemonFile)).toBe(false);
+    expect(calls.filter((command) => command[0] === "launchctl")).toEqual([
+      ["launchctl", "bootout", `gui/501/${LAUNCH_AGENT_LABEL}`],
+      ["launchctl", "bootstrap", "gui/501", path.join(dir, "Library", "LaunchAgents", `${LAUNCH_AGENT_LABEL}.plist`)],
+      ["launchctl", "print", `gui/501/${DAEMON_AGENT_LABEL}`],
+      ["launchctl", "bootout", `gui/501/${DAEMON_AGENT_LABEL}`],
+      ["launchctl", "bootstrap", "gui/501", daemonFile],
+      ["launchctl", "bootout", `gui/501/${LAUNCH_AGENT_LABEL}`],
+      ["launchctl", "bootstrap", "gui/501", path.join(dir, "Library", "LaunchAgents", `${LAUNCH_AGENT_LABEL}.plist`)],
+      ["launchctl", "bootout", `gui/501/${DAEMON_AGENT_LABEL}`],
+    ]);
+    // Without the daemon agent, the helper is not told its label, so it hides the controls that need one.
+    expect(fs.readFileSync(path.join(dir, "Library", "LaunchAgents", `${LAUNCH_AGENT_LABEL}.plist`), "utf8")).not.toContain("OUTLINESYNC_DAEMON_LABEL");
+    expect(out.out().split("\n").filter((line) => line.startsWith("  daemon"))).toEqual(["  daemon    not installed (--no-daemon); the previous agent was removed"]);
+  });
+
+  test("--no-daemon with no previous agent says so plainly, and the helper plist leaves the label out", () => {
+    const dir = tmp("no-daemon-clean");
+    const loaded = setup(dir);
+    const out = capture();
+    const calls: string[][] = [];
+    const recording = (inner: ProcessRunner): ProcessRunner => (command) => (calls.push([...command]), inner(command));
+    const run = recording(scripted({ version: { code: 0, stdout: "Apple Swift version 6.1.2 (x)" } }));
+    const environment = { ...MAC, home: dir, env: { OUTLINESYNC_MENUBAR_DIR: dir } };
+    expect(installMenubar(loaded, out.io, { noDaemon: true }, { environment, run })).toBe(0);
+    const helperPlist = path.join(dir, "Library", "LaunchAgents", `${LAUNCH_AGENT_LABEL}.plist`);
+    expect(fs.existsSync(path.join(dir, "Library", "LaunchAgents", `${DAEMON_AGENT_LABEL}.plist`))).toBe(false);
+    expect(fs.readFileSync(helperPlist, "utf8")).not.toContain("OUTLINESYNC_DAEMON_LABEL");
+    expect(calls.filter((command) => command[0] === "launchctl")).toEqual([
+      ["launchctl", "bootout", `gui/501/${LAUNCH_AGENT_LABEL}`],
+      ["launchctl", "bootstrap", "gui/501", helperPlist],
+      ["launchctl", "bootout", `gui/501/${DAEMON_AGENT_LABEL}`],
+    ]);
+    expect(out.out().split("\n").filter((line) => line.startsWith("  daemon"))).toEqual(["  daemon    not installed (--no-daemon)"]);
+  });
+
+  test("a daemon agent file that cannot be written is said so; the helper itself stays in place", () => {
+    const dir = tmp("daemon-refused");
+    const loaded = setup(dir);
+    const dest = path.join(dir, "menu");
+    // A folder where the daemon's plist should go: the helper's own plist writes fine, only the
+    // daemon's cannot land.
+    fs.mkdirSync(path.join(dest, `${DAEMON_AGENT_LABEL}.plist`), { recursive: true });
+    const out = capture();
+    const run = scripted({ version: { code: 0, stdout: "Apple Swift version 6.1.2 (x)" } });
+    expect(installMenubar(loaded, out.io, { dest }, { environment: MAC, run })).toBe(1);
+    expect(out.out()).toBe("");
+    expect(out.err()).toBe(
+      `outline-sync: the menu bar helper is installed at ${path.join(dest, BUNDLE_NAME)}, but the daemon agent file could not be written to ${path.join(dest, `${DAEMON_AGENT_LABEL}.plist`)} (EISDIR)\n`,
+    );
+    expect(fs.existsSync(path.join(dest, BUNDLE_NAME))).toBe(true);
+    expect(fs.readdirSync(path.join(dest, BUNDLE_NAME, "Contents")).sort()).toEqual(["Info.plist", "MacOS"]);
+  });
+
+  test("--dest writes both agent files beside the bundle and asks launchd for nothing", () => {
+    const dir = tmp("dest-agents");
+    const dest = path.join(dir, "menu");
+    const loaded = setup(dir);
+    const out = capture();
+    const calls: string[][] = [];
+    const recording = (inner: ProcessRunner): ProcessRunner => (command) => (calls.push([...command]), inner(command));
+    const run = recording(scripted({ version: { code: 0, stdout: "Apple Swift version 6.1.2 (x)" } }));
+    expect(installMenubar(loaded, out.io, { dest }, { environment: MAC, run })).toBe(0);
+    expect(fs.readdirSync(dest).sort()).toEqual([BUNDLE_NAME, `${LAUNCH_AGENT_LABEL}.plist`, `${DAEMON_AGENT_LABEL}.plist`]);
+    expect(calls.some((command) => command[0] === "launchctl")).toBe(false);
+    expect(out.out()).toContain(`  daemon    ${path.join(dest, `${DAEMON_AGENT_LABEL}.plist`)}\n`);
+    expect(out.out()).toContain("  daemon    not loaded (--dest was given)\n");
+  });
+
+  test("a daemon already running in the foreground is said so, and the agent still loads to take over when it stops", () => {
+    const dir = tmp("foreground");
+    const loaded = setup(dir);
+    fs.mkdirSync(path.join(dir, "data"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "data", "status.json"), JSON.stringify({ state: "running", pid: process.pid }));
+    const out = capture();
+    const calls: string[][] = [];
+    const recording = (inner: ProcessRunner): ProcessRunner => (command) => (calls.push([...command]), inner(command));
+    const run = recording(scripted({ version: { code: 0, stdout: "Apple Swift version 6.1.2 (x)" } }));
+    expect(installMenubar(loaded, out.io, {}, { environment: { ...MAC, home: dir, env: { OUTLINESYNC_MENUBAR_DIR: dir } }, run })).toBe(0);
+    expect(out.out()).toContain(`  daemon    already running in the foreground (process ${process.pid}); the agent takes over when it stops\n`);
+    expect(calls.at(-1)).toEqual(["launchctl", "bootstrap", "gui/501", path.join(dir, "Library", "LaunchAgents", `${DAEMON_AGENT_LABEL}.plist`)]);
+    expect(out.out()).toContain("  daemon    loaded; starts now and at login\n");
+  });
+
+  test("a daemon launchd itself is running is restarted by the swap, without the takeover line", () => {
+    const dir = tmp("launchd-owned");
+    const loaded = setup(dir);
+    fs.mkdirSync(path.join(dir, "data"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "data", "status.json"), JSON.stringify({ state: "running", pid: process.pid }));
+    const out = capture();
+    const run = scripted({ version: { code: 0, stdout: "Apple Swift version 6.1.2 (x)" }, launchctl: { code: 0, stdout: "state = running\n" } });
+    expect(installMenubar(loaded, out.io, {}, { environment: { ...MAC, home: dir, env: { OUTLINESYNC_MENUBAR_DIR: dir } }, run })).toBe(0);
+    expect(out.out()).not.toContain("takes over");
+    expect(out.out()).toContain("  daemon    loaded; starts now and at login\n");
+  });
+
+  test("uninstall boots out and removes both agents, whichever of them was there", () => {
+    const dir = tmp("uninstall");
+    const loaded = setup(dir);
+    const environment = { ...MAC, home: dir, env: { OUTLINESYNC_MENUBAR_DIR: dir } };
+    const calls: string[][] = [];
+    const recording = (inner: ProcessRunner): ProcessRunner => (command) => (calls.push([...command]), inner(command));
+    const run = recording(scripted({ version: { code: 0, stdout: "Apple Swift version 6.1.2 (x)" } }));
+    expect(installMenubar(loaded, capture().io, {}, { environment, run })).toBe(0);
+    const removed = capture();
+    expect(uninstallMenubar(loaded, removed.io, {}, { environment, run })).toBe(0);
+    expect(calls.filter((command) => command[1] === "bootout")).toEqual([
+      ["launchctl", "bootout", `gui/501/${LAUNCH_AGENT_LABEL}`],
+      ["launchctl", "bootout", `gui/501/${DAEMON_AGENT_LABEL}`],
+      ["launchctl", "bootout", `gui/501/${LAUNCH_AGENT_LABEL}`],
+      ["launchctl", "bootout", `gui/501/${DAEMON_AGENT_LABEL}`],
+    ]);
+    const agents = path.join(dir, "Library", "LaunchAgents");
+    expect(fs.readdirSync(agents)).toEqual([]);
+    expect(removed.out()).toContain("Menu bar helper removed\n");
+    expect(removed.out()).toContain(`  ${path.join(agents, `${LAUNCH_AGENT_LABEL}.plist`)}\n`);
+    expect(removed.out()).toContain(`  ${path.join(agents, `${DAEMON_AGENT_LABEL}.plist`)}\n`);
   });
 
   test("the default folder is under Application Support unless the environment names one", () => {
     expect(menubarPaths(MAC, undefined).bundle).toBe("/Users/tester/Library/Application Support/outlineSync/menu/OutlineSync Menu.app");
     expect(menubarPaths({ ...MAC, env: { OUTLINESYNC_MENUBAR_DIR: " /opt/menu " } }, undefined).bundle).toBe("/opt/menu/OutlineSync Menu.app");
     expect(menubarPaths({ ...MAC, env: { OUTLINESYNC_MENUBAR_DIR: "" } }, undefined).plist).toBe(`/Users/tester/Library/LaunchAgents/${LAUNCH_AGENT_LABEL}.plist`);
-    expect(defaultMenubarEnvironment()).toMatchObject({ platform: process.platform, home: process.env.HOME ?? "" });
+    expect(menubarPaths(MAC, undefined).daemonPlist).toBe(`/Users/tester/Library/LaunchAgents/${DAEMON_AGENT_LABEL}.plist`);
+    expect(menubarPaths(MAC, "/opt/menu").daemonPlist).toBe(`/opt/menu/${DAEMON_AGENT_LABEL}.plist`);
+    expect(defaultMenubarEnvironment()).toMatchObject({ platform: process.platform, home: process.env.HOME ?? "", interpreter: process.execPath });
+    expect(path.isAbsolute(defaultMenubarEnvironment().entry)).toBe(true);
   });
 
-  test("the agent file escapes what XML reserves", () => {
-    const text = launchAgentPlist("/a/b&c.app/MacOS/Menu", "/x/status.json", "/y/<config>.json");
+  test("the agent file escapes what XML reserves, and names the daemon agent only when there is one", () => {
+    const text = launchAgentPlist("/a/b&c.app/MacOS/Menu", "/x/status.json", "/y/<config>.json", DAEMON_AGENT_LABEL);
     expect(text).toContain("<string>/a/b&amp;c.app/MacOS/Menu</string>");
     expect(text).toContain("<string>/y/&lt;config&gt;.json</string>");
     expect(text).toContain("<key>OUTLINESYNC_STATUS</key><string>/x/status.json</string>");
+    expect(text).toContain(`<key>OUTLINESYNC_DAEMON_LABEL</key><string>${DAEMON_AGENT_LABEL}</string>`);
+    const bare = launchAgentPlist("/a/b&c.app/MacOS/Menu", "/x/status.json", "/y/<config>.json", null);
+    expect(bare).not.toContain("OUTLINESYNC_DAEMON_LABEL");
   });
 });
 

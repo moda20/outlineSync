@@ -102,6 +102,22 @@ describe("readStatusSnapshot", () => {
     expect(readStatusSnapshot(path.join(dir, "broken.json"))).toEqual({ kind: "unreadable" });
   });
 
+  test("the config fingerprint fields are read, and a value of the wrong type costs only them", () => {
+    const withFingerprint = running({ configFile: "/srv/outline/config.yaml", configSha: "abc123", configLoadedAt: "2026-12-24T09:00:00.000Z", restartPending: true });
+    const file = path.join(tmp("fingerprint"), "status.json");
+    fs.writeFileSync(file, JSON.stringify(withFingerprint));
+    expect(readStatusSnapshot(file)).toEqual({ kind: "read", snapshot: withFingerprint });
+
+    fs.writeFileSync(file, JSON.stringify({ ...running(), configFile: 1, configSha: {}, configLoadedAt: true, restartPending: "yes" }));
+    const read = readStatusSnapshot(file);
+    expect(read.kind).toBe("read");
+    if (read.kind !== "read") return;
+    expect(read.snapshot.configFile).toBeUndefined();
+    expect(read.snapshot.configSha).toBeUndefined();
+    expect(read.snapshot.configLoadedAt).toBeUndefined();
+    expect(read.snapshot.restartPending).toBeUndefined();
+  });
+
   test("the snapshot the app really writes decodes, including the unconfirmed count", async () => {
     const { StatusFile, syncFinished } = await import("../../src/app/status");
     const file = path.join(tmp("real"), "status.json");

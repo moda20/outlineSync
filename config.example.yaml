@@ -12,9 +12,12 @@
 server:
   # Address the webhook receiver listens on. Keep 127.0.0.1 unless another
   # machine must reach this one: Outline's server has to POST here, so for a
-  # self-hosted Outline on another machine use this machine's LAN address.
-  # 0.0.0.0 (every interface) is only right inside a container; the address
-  # for Outline is then given to "webhook register --url" instead (DOCKER.md).
+  # self-hosted Outline on another machine use this machine's reachable LAN
+  # address.
+  # Set 0.0.0.0 when the app runs in a container, so the port is
+  # reachable from outside it; the address Outline must POST to is then the
+  # machine's reachable address, given to "webhook register --url" instead
+  # (DOCKER.md).
   host: 127.0.0.1
 
   # Port of the webhook receiver, from 1 to 65535.

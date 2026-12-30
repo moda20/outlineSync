@@ -1,6 +1,8 @@
 # outlineSync as a systemd user service: it starts with the user's session, or at boot once
 # lingering is enabled, and is restarted when it stops with a failure.
 #
+# "outline-sync systemd install" does all of this for you, with this machine's real paths;
+# the steps below remain for doing it by hand.
 # Install (replace nothing: %h is the home folder of the user it runs as):
 #   mkdir -p ~/.config/systemd/user
 #   cp outlineSync.service.example ~/.config/systemd/user/outlineSync.service
@@ -23,9 +25,11 @@ WorkingDirectory=%h/outlineSync
 # Secrets, one KEY=value line each, in a file only you can read (chmod 600):
 #   OUTLINE_API_KEY=...
 #   OUTLINE_WEBHOOK_SECRET=...
-# The leading "-" lets the service start without the file, for a .env in the folder above.
-EnvironmentFile=-%h/.config/outlineSync/env
-ExecStart=/usr/bin/node %h/outlineSync/dist/index.js start
+# The .env beside config.yaml: the app reads the same file from its working folder, so systemd
+# and a foreground run share one source of secrets. The leading "-" lets the service start
+# without the file.
+EnvironmentFile=-%h/outlineSync/.env
+ExecStart=/usr/bin/node %h/outlineSync/dist/index.js start --config %h/outlineSync/config.yaml
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20

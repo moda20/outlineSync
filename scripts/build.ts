@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, mkdirSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 
 const ROOT = path.join(import.meta.dirname, "..");
@@ -21,6 +21,13 @@ if (!built.success) {
 
 mkdirSync(path.join(DIST, "menubar"), { recursive: true });
 copyFileSync(path.join(ROOT, "src", "menubar", "main.swift"), path.join(DIST, "menubar", "main.swift"));
+// The image build context carries no deploy/ folder, and a container has no systemd user manager to
+// install a service in; every packaged layout does ship the template.
+const unitTemplate = path.join(ROOT, "deploy", "systemd", "outlineSync.service.example");
+if (existsSync(unitTemplate)) {
+  mkdirSync(path.join(DIST, "systemd"), { recursive: true });
+  copyFileSync(unitTemplate, path.join(DIST, "systemd", "outlineSync.service.example"));
+}
 chmodSync(OUTPUT, 0o755);
 
 const artifact = await Bun.file(OUTPUT).text();

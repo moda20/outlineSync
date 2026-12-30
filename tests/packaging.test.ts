@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
 import { loadConfig } from "../src/config/loader";
@@ -60,6 +60,13 @@ describe("the build context", () => {
   });
 });
 
+describe("the built layout", () => {
+  test("carries the menubar source and the systemd unit template beside the bundle", () => {
+    expect(existsSync(path.join(PROJECT_ROOT, "dist", "menubar", "main.swift"))).toBe(true);
+    expect(existsSync(path.join(PROJECT_ROOT, "dist", "systemd", "outlineSync.service.example"))).toBe(true);
+  });
+});
+
 describe("the compose example", () => {
   const compose = YAML.parse(read("docker-compose.example.yml")) as { services: Record<string, Record<string, unknown>>; volumes: Record<string, unknown> };
   const service = compose.services.outlinesync!;
@@ -94,12 +101,16 @@ describe("the background-service examples", () => {
   const plist = read("deploy/launchd/dev.moda20.outlineSync.plist.example");
   const unit = read("deploy/systemd/outlineSync.service.example");
 
-  test("the launchd job starts at login, is kept alive and restarts slowly", () => {
+  test("the launchd job starts at login, is kept alive, restarts slowly and names its config file", () => {
     expect(plist).toContain("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\"");
     for (const key of ["Label", "ProgramArguments", "WorkingDirectory", "EnvironmentVariables", "RunAtLoad", "KeepAlive", "ThrottleInterval", "StandardOutPath", "StandardErrorPath"]) expect(plist, key).toContain(`<key>${key}</key>`);
     expect(plist).toContain("<string>dev.moda20.outlineSync</string>");
-    expect(plist).toMatch(/<string>\/opt\/homebrew\/bin\/node<\/string>\s*<string>\/Users\/USER\/outlineSync\/dist\/index\.js<\/string>\s*<string>start<\/string>/u);
+    expect(plist).toMatch(
+      /<string>\/opt\/homebrew\/bin\/node<\/string>\s*<string>\/Users\/USER\/outlineSync\/dist\/index\.js<\/string>\s*<string>start<\/string>\s*<string>--config<\/string>\s*<string>\/Users\/USER\/outlineSync\/config\.yaml<\/string>/u,
+    );
     expect(plist).toMatch(/<key>ThrottleInterval<\/key>\s*<integer>\d+<\/integer>/u);
+    expect(plist).toMatch(/<string>\/Users\/USER\/Library\/Logs\/outlineSync\.launchd\.(out|err)\.log<\/string>/u);
+    expect(plist).not.toContain("/tmp/");
     expect(plist.match(/<dict>/gu)).toHaveLength(plist.match(/<\/dict>/gu)?.length ?? 0);
     expect(plist).not.toMatch(SECRET_LOOK);
   });
@@ -107,8 +118,8 @@ describe("the background-service examples", () => {
   test("the systemd user service reads its secrets from a file and is restarted on failure", () => {
     const section = (name: string): string => unit.split(`[${name}]`)[1]?.split(/\n\[/u)[0] ?? "";
     for (const name of ["Unit", "Service", "Install"]) expect(unit, name).toContain(`[${name}]`);
-    expect(section("Service")).toMatch(/^ExecStart=\/usr\/bin\/node %h\/outlineSync\/dist\/index\.js start$/mu);
-    expect(section("Service")).toMatch(/^EnvironmentFile=-%h\/\.config\/outlineSync\/env$/mu);
+    expect(section("Service")).toMatch(/^ExecStart=\/usr\/bin\/node %h\/outlineSync\/dist\/index\.js start --config %h\/outlineSync\/config\.yaml$/mu);
+    expect(section("Service")).toMatch(/^EnvironmentFile=-%h\/outlineSync\/\.env$/mu);
     expect(section("Service")).toMatch(/^Restart=on-failure$/mu);
     expect(section("Service")).toMatch(/^WorkingDirectory=%h\/outlineSync$/mu);
     expect(section("Service")).toMatch(/^NoNewPrivileges=yes$/mu);
@@ -135,6 +146,7 @@ describe("the Homebrew formula", () => {
     expect(formula).toMatch(/libexec\.install "dist\/index\.js"/u);
     expect(formula).toMatch(/libexec\.install "dist\/package\.json"/u);
     expect(formula).toMatch(/\(libexec\/"menubar"\)\.install "dist\/menubar\/main\.swift"/u);
+    expect(formula).toMatch(/\(libexec\/"systemd"\)\.install "dist\/systemd\/outlineSync\.service\.example"/u);
     expect(formula).toMatch(/\(libexec\/"examples"\)\.install "examples\/config\.example\.yaml", "examples\/\.env\.example"/u);
     expect(formula).toMatch(/bin\.install_symlink libexec\/"index\.js" => "outline-sync"/u);
     expect(formula).toMatch(/def caveats/u);
@@ -150,6 +162,7 @@ describe("the release tarball", () => {
       'path.join(staging, "dist", "index.js")',
       'path.join(staging, "dist", "package.json")',
       'path.join(staging, "dist", "menubar", "main.swift")',
+      'path.join(staging, "dist", "systemd", "outlineSync.service.example")',
       'path.join(staging, "examples", "config.example.yaml")',
       'path.join(staging, "examples", ".env.example")',
     ]) {
@@ -161,13 +174,19 @@ describe("the release tarball", () => {
     expect(release).toContain("sha256");
     // Every path staged into the folder, folders included; the tarball holds these and nothing else.
     const stagedPaths = [...release.matchAll(/path\.join\(staging, ([^)]+)\)/gu)].map(([, args]) => args!.split(", ").map((part) => part.replace(/"/gu, "")).join("/"));
-    expect([...new Set(stagedPaths)].sort()).toEqual(["LICENSE", "README.md", "dist/index.js", "dist/menubar", "dist/menubar/main.swift", "dist/package.json", "examples", "examples/.env.example", "examples/config.example.yaml"]);
+    expect([...new Set(stagedPaths)].sort()).toEqual(["LICENSE", "README.md", "dist/index.js", "dist/menubar", "dist/menubar/main.swift", "dist/package.json", "dist/systemd", "dist/systemd/outlineSync.service.example", "examples", "examples/.env.example", "examples/config.example.yaml"]);
   });
 
   test("stages no Docker files, so the extracted folder is never a build context", () => {
     expect(release).not.toContain("Dockerfile");
     expect(release).not.toContain("docker-compose");
     expect(release).not.toContain(".dockerignore");
+  });
+
+  test("stages the systemd template only when the build put one in dist, like build.ts does", () => {
+    expect(release).toMatch(
+      /const unitTemplate = path\.join\(DIST, "systemd", "outlineSync\.service\.example"\);\nif \(existsSync\(unitTemplate\)\) \{\n  mkdirSync\(path\.join\(staging, "dist", "systemd"\), \{ recursive: true \}\);\n  copyFileSync\(unitTemplate, path\.join\(staging, "dist", "systemd", "outlineSync\.service\.example"\)\);\n\}/u,
+    );
   });
 });
 
@@ -191,10 +210,11 @@ describe("the release workflow", () => {
     expect(parsed.permissions).toEqual({ contents: "read" });
   });
 
-  test("runs verify, then the image, then the release, each with only the permissions it needs", () => {
-    expect(Object.keys(parsed.jobs!)).toEqual(["verify", "publish-image", "release"]);
+  test("runs verify, then the image and npm, then the release, each with only the permissions it needs", () => {
+    expect(Object.keys(parsed.jobs!)).toEqual(["verify", "publish-image", "publish-npm", "release"]);
     expect(parsed.jobs!["publish-image"]!.needs).toBe("verify");
-    expect(releaseJob.needs).toEqual(["verify", "publish-image"]);
+    expect(parsed.jobs!["publish-npm"]!.needs).toBe("verify");
+    expect(releaseJob.needs).toEqual(["verify", "publish-image", "publish-npm"]);
     expect(verifyJob["runs-on"]).toBe("ubuntu-24.04");
     expect(verifyJob["timeout-minutes"]).toBe(30);
     expect(verifyJob.permissions).toEqual({ contents: "read" });
@@ -236,11 +256,12 @@ describe("the release workflow", () => {
     }
   });
 
-  test("refuses unreleased tag shapes in all three jobs, and checks the version in each", () => {
+  test("refuses unreleased tag shapes in all four jobs, and checks the version in each", () => {
     const guard = '[[ ! "${TAG}" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]';
-    expect(workflow.split(guard)).toHaveLength(4);
+    expect(workflow.split(guard)).toHaveLength(5);
     expect(workflow.match(/jq -r \.version package\.json/gu)).toHaveLength(2);
     expect(workflow.match(/grep -q "releases\/download\/v\$\{VERSION\}\/" deploy\/homebrew\/Formula\/outline-sync-cli\.rb/gu)).toHaveLength(2);
+    expect(workflow).toContain('if [ ! -f "dist/outline-sync-cli-${VERSION}.tgz" ]');
     const verifyGuard = verifyJob.steps!.find((step) => step.name === "Refuse tags that are not released versions");
     expect(verifyGuard, verifyJob.steps!.map((step) => step.name ?? "").join(" | ")).toBeDefined();
     expect(verifyGuard!.run).toContain('VERSION="$(node -p \'require("./package.json").version\')"');
@@ -255,8 +276,8 @@ describe("the release workflow", () => {
     expect(workflow).not.toMatch(/^\s*cache:\s*\S+/mu);
   });
 
-  test("fails the verify job when the tarball is missing, and warns before replacing a published one", () => {
-    expect(workflow).toMatch(/if-no-files-found:\s*error/u);
+  test("fails the verify job when either tarball is missing, and warns before replacing a published one", () => {
+    expect(workflow.match(/if-no-files-found:\s*error/gu)).toHaveLength(2);
     expect(workflow).toContain("::warning::the tarball was rebuilt");
     expect(workflow).toContain("removeArtifacts: true");
     expect(workflow).toContain("grep 'for the Homebrew formula'");
@@ -274,7 +295,7 @@ describe("the release workflow", () => {
     expect(workflow.match(/dist\/\*\.tar\.gz/gu)).toHaveLength(2);
   });
 
-  test("runs the suite and the extracted tarball in verify, and uploads the validated tarball last", () => {
+  test("runs the suite and both extracted tarballs in verify, and uploads the validated npm tarball last", () => {
     const names = verifyJob.steps!.map((step) => step.name ?? "");
     const order = [
       "Install dependencies",
@@ -282,6 +303,8 @@ describe("the release workflow", () => {
       "Package the release tarball",
       "Run the extracted tarball the way a user would",
       "Upload the tarball the step above validated",
+      "Run the npm tarball the way a user would",
+      "Upload the npm tarball the step above validated",
     ].map((name) => names.indexOf(name));
     for (const index of order) expect(index, names.join(" | ")).toBeGreaterThan(-1);
     expect(order).toEqual([...order].sort((a, b) => a - b));
@@ -290,7 +313,10 @@ describe("the release workflow", () => {
     expect(byName("Package the release tarball").run).toBe("bun scripts/release.ts");
     expect(byName("Run the extracted tarball the way a user would").run).toContain('node "${LAYOUT}/${FOLDER}/dist/index.js" version');
     expect(byName("Run the extracted tarball the way a user would").run).not.toMatch(/\bdocker\b/u);
-    expect(names[names.length - 1]).toBe("Upload the tarball the step above validated");
+    expect(byName("Run the npm tarball the way a user would").run).toContain('tar -xzf "dist/outline-sync-cli-${VERSION}.tgz"');
+    expect(byName("Run the npm tarball the way a user would").run).toContain('node "${LAYOUT}/package/dist/index.js" version');
+    expect(byName("Upload the npm tarball the step above validated").with).toEqual({ name: "npm-tarball", path: "dist/*.tgz", "if-no-files-found": "error" });
+    expect(names[names.length - 1]).toBe("Upload the npm tarball the step above validated");
   });
 
   test("the release job downloads the tarball verify validated, then writes the notes, then releases", () => {
@@ -424,6 +450,100 @@ describe("the image publishing job", () => {
     expect(docker).toContain("delete the `build: .` line");
     expect(docker).toContain("change the `image:` line to `ghcr.io/moda20/outlinesync:0.1.0`");
     expect(read("docker-compose.example.yml")).toContain("change the image: line below to");
+  });
+});
+
+describe("the npm publishing job", () => {
+  const workflow = read(".github/workflows/release.yml");
+  type Step = { name?: string; id?: string; if?: string; run?: string; uses?: string; env?: Record<string, unknown>; with?: Record<string, unknown> };
+  const parsed = YAML.parse(workflow) as {
+    jobs?: Record<string, { needs?: string | string[]; "runs-on"?: string; "timeout-minutes"?: number; permissions?: Record<string, string>; steps?: Step[] }>;
+  };
+  const job = parsed.jobs!["publish-npm"]!;
+  const names = (): string[] => (job.steps ?? []).map((step) => step.name ?? "");
+
+  test("waits for the verify job, and the release job waits for it", () => {
+    expect(job.needs).toBe("verify");
+    expect(parsed.jobs!.release!.needs).toContain("publish-npm");
+    expect(job["runs-on"]).toBe("ubuntu-24.04");
+    expect(job["timeout-minutes"]).toBe(30);
+  });
+
+  test("may mint an OIDC token and nothing else: no npm token secret exists anywhere", () => {
+    expect(job.permissions).toEqual({ contents: "read", "id-token": "write" });
+    // A NODE_AUTH_TOKEN env would make npm fall back to token auth and silently skip the
+    // trusted-publishing exchange, so the job must never define one.
+    expect(workflow).not.toContain("NODE_AUTH_TOKEN");
+    expect((job.steps ?? []).every((step) => step.env === undefined)).toBe(true);
+  });
+
+  test("checks nothing out, installs no dependency and builds nothing: it republishes the artifact verify packed", () => {
+    expect(names()).toEqual([
+      "Download the tarball the verify job validated",
+      "Refuse tags that are not released versions",
+      "Set up Node",
+      "Upgrade npm",
+      "Skip versions that are already on npm",
+      "Publish the tarball the verify job validated",
+    ]);
+    expect((job.steps ?? []).map((step) => step.uses ?? "").filter((use) => use !== "")).toEqual([
+      "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+      "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+    ]);
+  });
+
+  test("downloads the artifact verify uploaded under the same name and path", () => {
+    const download = (job.steps ?? []).find((step) => step.name === "Download the tarball the verify job validated")!;
+    expect(download, names().join(" | ")).toBeDefined();
+    expect(download.with).toEqual({ name: "npm-tarball", path: "dist" });
+  });
+
+  test("checks the tag's version through the tarball's filename, which npm pack named from package.json", () => {
+    const guard = (job.steps ?? []).find((step) => step.name === "Refuse tags that are not released versions")!;
+    expect(guard, names().join(" | ")).toBeDefined();
+    expect(guard.run).toContain('VERSION="${TAG#v}"');
+    expect(guard.run).toContain('if [ ! -f "dist/outline-sync-cli-${VERSION}.tgz" ]');
+  });
+
+  test("skips a version that is already published, because an npm version can never be republished", () => {
+    const skip = (job.steps ?? []).find((step) => step.name === "Skip versions that are already on npm")!;
+    expect(skip, names().join(" | ")).toBeDefined();
+    expect(skip.id).toBe("published");
+    expect(skip.run).toBe([
+      "set -euo pipefail",
+      'VERSION="${GITHUB_REF_NAME#v}"',
+      'if npm view "outline-sync-cli@${VERSION}" version >/dev/null 2>&1; then',
+      '  echo "::notice::outline-sync-cli@${VERSION} is already published; npm versions are immutable, so it is left alone"',
+      '  echo "skip=true" >> "${GITHUB_OUTPUT}"',
+      "else",
+      '  echo "skip=false" >> "${GITHUB_OUTPUT}"',
+      "fi",
+      "",
+    ].join("\n"));
+    const publish = (job.steps ?? []).find((step) => step.name === "Publish the tarball the verify job validated")!;
+    expect(publish, names().join(" | ")).toBeDefined();
+    expect(publish.if).toBe("steps.published.outputs.skip != 'true'");
+  });
+
+  test("publishes the downloaded tarball with the ./ prefix npm needs to see a file, not a GitHub shorthand", () => {
+    const publish = (job.steps ?? []).find((step) => step.name === "Publish the tarball the verify job validated")!;
+    expect(publish.run).toContain('npm publish "./dist/outline-sync-cli-${VERSION}.tgz" --access public');
+    expect(workflow).not.toContain('npm publish "dist/outline-sync-cli-${VERSION}.tgz"');
+  });
+
+  test("uses a registry-bound Node with the caches off, and an npm new enough for the OIDC exchange", () => {
+    const setup = (job.steps ?? []).find((step) => step.name === "Set up Node")!;
+    expect(setup, names().join(" | ")).toBeDefined();
+    expect(setup.with).toMatchObject({ "node-version": 24, "registry-url": "https://registry.npmjs.org", "package-manager-cache": false });
+    const upgrade = (job.steps ?? []).find((step) => step.name === "Upgrade npm")!;
+    expect(upgrade, names().join(" | ")).toBeDefined();
+    expect(upgrade.run).toBe("npm install -g npm@11");
+  });
+
+  test("points the release body at the published package", () => {
+    const line = workflow.split("\n").find((l) => l.includes('echo "npm:'));
+    expect(line, 'echo "npm:').toBeDefined();
+    expect(line).toContain("npm install -g outline-sync-cli@${VERSION}");
   });
 });
 

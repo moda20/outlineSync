@@ -63,7 +63,7 @@ Exporting the variables in the shell instead of `.env` works too.
    outline-sync start
    ```
 
-5. Optional, macOS: a menu bar item that shows the state of the app:
+5. Optional, macOS: a menu bar item, plus the app as a background service that starts at login:
 
    ```sh
    outline-sync menubar install
@@ -101,7 +101,7 @@ A key the app does not know is an error, so a typo is reported rather than ignor
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `server.host` | `127.0.0.1` | Address the webhook receiver listens on. Outline's server must be able to POST here, so a self-hosted Outline on another machine needs this machine's LAN address. |
+| `server.host` | `127.0.0.1` | Address the webhook receiver listens on. Outline's server must be able to POST here, so a self-hosted Outline on another machine needs this machine's LAN address. Set `0.0.0.0` when the app runs in a container, so the port is reachable from outside it; the address Outline must POST to is then the machine's reachable address, given to `webhook register --url` instead (see [DOCKER.md](DOCKER.md)). |
 | `server.port` | `48127` | Port of the receiver, 1 to 65535. |
 | `server.webhookSecret` | required | The signing secret of the webhook, at least 20 characters, no spaces. Every delivery without a valid signature is refused. |
 | `server.signatureMaxAgeMs` | `300000` | How old a signed delivery may be, in milliseconds. Protects against a captured delivery being replayed. At least 1000. |
@@ -158,6 +158,37 @@ The single `read` scope covers them and is simpler to type. If you use `webhook 
 ```
 
 That key must belong to an admin. Give the key an expiry date and make a new one when it ends: an expired key answers 401, and `doctor --online` says so.
+
+## Changing the configuration
+
+A one-shot `sync` always reads `config.yaml` fresh: every run is a new process, so the next one picks an edit up on its own.
+
+`start` is different: it reads `config.yaml` once, when it starts, and keeps running that copy — the app's own messages call this process the daemon. After an edit, tell it to look again:
+
+```sh
+outline-sync reload
+```
+
+`reload` validates the file first: a config that fails is reported and nothing is signalled, so the daemon is not even asked (exit `2`). It then sends the daemon one SIGHUP and waits up to 15 seconds for the confirmation. The answer is one of:
+
+- `already current` — the daemon runs this file already.
+- `reloaded` — the daemon now runs the new config.
+- `reloaded; some fields need a restart — the daemon's log lists them`.
+- No confirmation within 15 seconds: the reason is in the daemon's log, whose path `status` shows.
+
+When no daemon runs, `reload` exits with `1` and says so. Nothing needs reloading then: the next `sync`, or a new `start`, reads the file anyway.
+
+**What a reload applies.** Everything under `sync` except the root folder: the targets, `sync.reconcileIntervalSeconds`, `sync.includeTitleHeading`, `sync.debounceMs`, `sync.deletion.propagate` and `sync.conflict.mode`. The running sync engine is drained and rebuilt with the new targets, and one reconcile pass runs at once.
+
+**What needs a restart.** `server.*`, `storage.*`, `log.*`, `outline.*` (the address and the key) and `sync.rootDir`. The daemon logs which of them changed and keeps the old values; stop it and start it again to apply them.
+
+**A broken config never stops the daemon.** A file that will not load is logged and refused, and the running config stays. The same holds for a SIGHUP sent by hand.
+
+**`.env` is read at start only.** A new `OUTLINE_API_KEY` or `OUTLINE_WEBHOOK_SECRET` reaches the daemon only after a restart.
+
+**What the daemon runs.** `status` prints a `config` line: `current (<path>)` when the running config and the file match, with no restart-only change still pending; `changed since the daemon fully applied it — run "outline-sync reload"; fields that cannot apply live need a restart` when they do not. When the daemon was started from a different config file over the same database, the line says which file it runs instead.
+
+Signals do the same without the command, for whoever prefers them: `SIGHUP` to the daemon's process id reloads the config, and `SIGUSR1` runs a reconcile pass at once, recorded in the last-sync line with the trigger `manual`.
 
 ## Webhook & SYNC inner workings
 
@@ -303,15 +334,17 @@ All commands take `--config <path>` and exit with `0` on success. Run them as `o
 |---|---|
 | `start` | Receives webhooks and keeps the files in sync until stopped. One instance per sync folder and database: a second one refuses to start. |
 | `sync` | Syncs every target once, prints a summary and exits. |
+| `reload` | Tells the running daemon to re-read the config file. See [Changing the configuration](#changing-the-configuration). |
 | `validate` | Loads the config and reports every problem. `--online` also looks every target up in Outline. |
 | `webhook register` | Creates the webhook in Outline, or repairs it. `--url <address>` as described above. |
 | `status` | Shows whether the app runs and how the last sync went. |
 | `doctor` | Checks the setup and prints `PASS`, `WARN` or `FAIL`. `--online` also asks Outline, checks the webhook and compares the clocks. |
 | `config show` | Prints the config with the secrets masked. `--json` for JSON. |
-| `menubar install` / `menubar uninstall` | Adds or removes the macOS menu bar item. |
+| `menubar install` / `menubar uninstall` | Adds or removes the macOS menu bar item. `install` also sets the app up as a background service that starts at login; `--no-daemon` installs the menu bar item alone. |
+| `systemd install` / `systemd uninstall` | Linux: sets up or removes the app as a systemd user service and starts it. |
 | `version` | Prints the version. |
 
-`status`, `doctor`, `validate` and `config show` are safe to run while `start` runs. `sync` is not: it takes the same lock. Changes are repaired on the reconcile interval instead.
+`status`, `doctor`, `validate`, `config show` and `reload` are safe to run while `start` runs. `sync` is not: it takes the same lock. Changes are repaired on the reconcile interval instead.
 
 ### status and doctor
 
@@ -326,7 +359,11 @@ outline-sync running
     Personal  12 active
   webhooks   last 10 deliveries
     2026-12-25T09:58:12.000Z  documents.update  pending
+  sync root  /Users/you/outline-sync/docs
+  config     current (/Users/you/outline-sync/config.yaml)
 ```
+
+The `config` line says whether the running app still runs the file's config; [Changing the configuration](#changing-the-configuration) explains it.
 
 `doctor` checks offline: the config file's permissions, that the two secrets differ, that the log, data and sync folders can be written to, that the sync folder holds no symbolic links, the database and its schema version, and that the port is free or held by this app. With `--online` it adds: Outline answers and accepts the key, a webhook points at this app's address with the right events and secret, and the clock.
 
@@ -334,11 +371,20 @@ The clock matters: deliveries are signed with Outline's time and refused when ol
 
 ### status.json
 
-While it runs, the app writes `status.json` next to the database, every 15 seconds: state, process id, when it started, the last sync with its counts, documents tracked, the sync folder, the server address and the log file. It holds no secret and no document title. Its location is in the `status` output (`database`).
+While it runs, the app writes `status.json` next to the database, every 15 seconds: state, process id, when it started, the last sync with its counts, documents tracked, the sync folder, the server address and the log file; the config file the daemon runs (`configFile`), the sha and load time of the version it applied (`configSha` and `configLoadedAt`), and whether a reload left restart-only fields unapplied (`restartPending`). It holds no secret and no document title. Its location is in the `status` output (`database`).
 
 ### Menu bar (macOS)
 
-`menubar install` compiles a small helper, puts `OutlineSync Menu.app` into `~/Library/Application Support/outlineSync/menu` and makes it start at login. The item shows whether the app runs, how many documents are tracked and when the last sync was. It reads `status.json` and `config.safe.json`, a copy of the config with the secrets masked that the app writes next to it. It never reads `.env` or the config file, and it shows no secret. `menubar uninstall` removes both.
+`menubar install` compiles a small helper, puts `OutlineSync Menu.app` into `~/Library/Application Support/outlineSync/menu` and makes it start at login. It also installs the app itself as a background service that starts now and at login and is restarted after a crash; a clean stop stays stopped. `--no-daemon` installs the menu bar item alone. `menubar uninstall` removes both.
+
+The item shows whether the app runs, how many documents are tracked and when the last sync was, and offers the controls:
+
+- **Sync Now** runs a reconcile pass at once.
+- **Start outlineSync** starts the background service; **Stop outlineSync** stops the app cleanly, and the service leaves it stopped.
+- **Start at Login** switches the background service on and off for future logins.
+- **Show Configuration…** opens the masked config in a window.
+
+The helper reads `status.json` and `config.safe.json`, a copy of the config with the secrets masked that the app writes next to it and rewrites whenever a reload is accepted. It never reads `.env` or the config file, and it shows no secret.
 
 ## Logging
 
@@ -366,7 +412,15 @@ Where `auto` puts things:
 
 ## Running in the background
 
-Two ready-to-adapt examples, in [`deploy/`](deploy/). Both start the app in its own folder, so `.env` and a relative `sync.rootDir` are found.
+One command per platform installs the app as a background service that starts now and at login. Each is undone by its uninstall counterpart, and each reports a daemon already running in a terminal: the service takes over when it stops.
+
+- **macOS**: `outline-sync menubar install` installs the menu bar item (see [Menu bar (macOS)](#menu-bar-macos)) and a launchd agent, label `dev.moda20.outlineSync`, that runs the app in the background. It starts the app now and at login, and restarts it after a crash; a clean stop stays stopped. `--no-daemon` installs the menu bar item alone, and `menubar uninstall` removes both. Whatever launchd itself prints goes to `~/Library/Logs/outlineSync.launchd.*.log`; the app's own log is in `~/Library/Logs/outlineSync`.
+
+- **Linux**: `outline-sync systemd install` writes `~/.config/systemd/user/outlineSync.service` from the shipped template with this machine's real paths, reloads systemd, and starts the service now and at login (a service that was already active is restarted instead). It then enables linger, so the service keeps running after logout; without the privileges for that it prints the `sudo` command to run — without linger the service stops at logout. `systemd uninstall` stops the service and removes the unit file. Service output is in `journalctl --user -u outlineSync.service`.
+
+  The command refuses, with the reason and the way out, when the machine has no systemctl at all (Alpine, Devuan, Void and similar run other init systems), when systemd is installed but not the init system (a plain container, WSL without `[boot] systemd=true` in `/etc/wsl.conf`), or when the user manager cannot be reached from the shell (log in again over ssh, or run `sudo systemctl --user -M <user>@.host status outlineSync.service`). In those cases run `outline-sync start` in the foreground, or use the machine's own service tools.
+
+Prefer to place the files by hand? Two ready-to-adapt examples are in [`deploy/`](deploy/). Both start the app in its own folder, so `.env` and a relative `sync.rootDir` are found.
 
 - **macOS, launchd**: copy [`deploy/launchd/dev.moda20.outlineSync.plist.example`](deploy/launchd/dev.moda20.outlineSync.plist.example) to `~/Library/LaunchAgents/dev.moda20.outlineSync.plist`, replace `USER` with your account name, then:
 
@@ -375,9 +429,9 @@ Two ready-to-adapt examples, in [`deploy/`](deploy/). Both start the app in its 
   launchctl bootout "gui/$(id -u)/dev.moda20.outlineSync"   # stop and unload
   ```
 
-  It starts at login and is restarted whenever it stops. Whatever launchd itself prints goes to `/tmp/outlineSync.launchd.*.log`; the app's own log is in `~/Library/Logs/outlineSync`.
+  It starts at login and is restarted after a crash; a clean stop stays stopped. Whatever launchd itself prints goes to `~/Library/Logs/outlineSync.launchd.*.log`; the app's own log is in `~/Library/Logs/outlineSync`. This is the same file `menubar install` writes, under the same label: use one or the other, not both.
 
-- **Linux, systemd (user service)**: copy [`deploy/systemd/outlineSync.service.example`](deploy/systemd/outlineSync.service.example) to `~/.config/systemd/user/outlineSync.service`, adjust the paths, and put the secrets one per line in `~/.config/outlineSync/env` (`chmod 600`):
+- **Linux, systemd (user service)**: copy [`deploy/systemd/outlineSync.service.example`](deploy/systemd/outlineSync.service.example) to `~/.config/systemd/user/outlineSync.service`, adjust the paths, and put the secrets one per line in `~/outlineSync/.env` beside `config.yaml` (`chmod 600`) — the same `.env` the app reads in the foreground. This is the file `systemd install` writes with the real paths filled in:
 
   ```sh
   systemctl --user daemon-reload
@@ -386,8 +440,6 @@ Two ready-to-adapt examples, in [`deploy/`](deploy/). Both start the app in its 
   ```
 
   The unit makes the file system read-only except for the folders the app writes to. Run `doctor` once first: it creates them. If `sync.rootDir` points somewhere else than `./docs`, change `ReadWritePaths` in the unit to match, or the service does not start. Service output is in `journalctl --user -u outlineSync.service`.
-
-The menu bar item is a second, separate login item with its own label; both can be installed together.
 
 ## Docker
 
@@ -398,7 +450,7 @@ A prebuilt image is published on the GitHub Container Registry: `ghcr.io/moda20/
 | Code | Meaning |
 |---|---|
 | `0` | Success. For `sync`: finished, with or without files to change. |
-| `1` | A runtime failure: Outline could not be reached or refused, a target could not be synced, `doctor` found a `FAIL`, `status` has nothing to show yet, a usage error such as an unknown option or a bad `--url`. |
+| `1` | A runtime failure: Outline could not be reached or refused, a target could not be synced, `doctor` found a `FAIL`, `status` has nothing to show yet, `reload` found no running daemon or got no confirmation, a usage error such as an unknown option or a bad `--url`. |
 | `2` | The config file: missing, unreadable, invalid YAML, an unknown key, a missing variable, a value out of range. |
 
 On `1` and `2` the reason is one line on stderr. `start` stops with `0` on `SIGTERM` and `SIGINT`.
@@ -409,7 +461,7 @@ Start with `doctor`; add `--online` once the app can reach Outline.
 
 | Symptom | Cause and fix |
 |---|---|
-| `webhook register` says `server.host is "0.0.0.0", which names every interface` | Pass the address Outline must call with `--url`, or set `server.host` to it. |
+| `webhook register` says `server.host is "0.0.0.0", which names every interface, not one address Outline can POST to` | Inside a container keep 0.0.0.0 and pass the machine's reachable address with `--url`. Otherwise set `server.host` to this machine's reachable address, such as its LAN IP. |
 | `warning: server.host is 127.0.0.1, which only this machine can reach` | Outline's server cannot POST to your loopback address. Use the LAN address, or list it in `ALLOWED_PRIVATE_IP_ADDRESSES` on a self-hosted Outline. |
 | `webhook register` fails with an authentication error | Managing webhooks needs an API key of an admin, with the `webhookSubscriptions` scopes. |
 | `Outline refused to create the webhook (HTTP ...)` | On Outline Cloud the URL must be `https://`, and a workspace has at most 10 webhooks. |
@@ -422,6 +474,13 @@ Start with `doctor`; add `--online` once the app can reach Outline.
 | `FAIL data folder cannot write /data (EROFS)` | A one-off container command was run without the service's volumes. Use `docker compose run`. |
 | `exit 2`, `... is ${OUTLINE_API_KEY}, but that environment variable is not set or is empty` | The variable is missing where the app starts. For a service, check its working folder or environment file. |
 | `config file not found` | There is no `config.yaml` in the folder the app starts in. Copy `config.example.yaml` or point `--config` at it. |
+| `reload` says `no running daemon for this config` | Nothing runs for this config. Start the daemon (`start`, `menubar install` or `systemd install`); a one-shot `sync` picks the file up on its own. |
+| `reload` says the daemon did not confirm the reload within 15 s | The daemon got the signal but did not answer. Look at its log, whose path `status` shows: a config that does not validate is logged there and the old one keeps running. |
+| `status` prints `changed since the daemon fully applied it` | The daemon still runs the old config. Run `outline-sync reload`; fields that cannot apply live need a restart. |
+| `systemd install` says `this machine has no systemctl` | The machine runs another init system (Alpine, Devuan, Void and similar). Run `outline-sync start` in the foreground, or use that init system's own service tools. |
+| `systemd install` says systemd `is not the init system of this machine` | A plain container, or WSL without `[boot] systemd=true` in `/etc/wsl.conf`. Enable systemd there, or run `outline-sync start` in the foreground. |
+| `systemd install` says the user manager `could not be reached from this shell` | The shell has no user manager; it needs a real login session. Log in again over ssh, or run `sudo systemctl --user -M <user>@.host status outlineSync.service`. |
+| In the menu bar, `Start outlineSync` is greyed out | Greyed out while the daemon runs, by design. A Start that fails, or menu items missing the daemon controls, mean the background service is not installed: run `outline-sync menubar install` again (without `--no-daemon`). |
 
 ## Development
 

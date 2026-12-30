@@ -4,6 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { FAKE_KEY, FAKE_SECRET, MINIMAL_YAML, PROJECT_ROOT, useTempDirs, writeConfig } from "../helpers";
 import { OutlineApi, collection, document, type OutlineState } from "../fixtures/outline-api";
 import { runtimeProblem } from "../../src/platform/runtime";
+import { APP_VERSION } from "../../src/version";
 
 const entry = path.join(PROJECT_ROOT, "src", "index.ts");
 const bundle = path.join(PROJECT_ROOT, "dist", "index.js");
@@ -95,17 +96,17 @@ describe("the real entry point", () => {
 
   test("the bundle prints its version under bun and under node", async () => {
     const bunRun = await runBundle("bun", ["version"], tmp("bundle"));
-    expect(bunRun).toMatchObject({ code: 0, out: "0.1.0\n" });
+    expect(bunRun).toMatchObject({ code: 0, out: `${APP_VERSION}\n` });
     if (nodeWorks) {
       const nodeRun = await runBundle("node", ["version"], tmp("bundle"));
-      expect(nodeRun).toMatchObject({ code: 0, out: "0.1.0\n" });
+      expect(nodeRun).toMatchObject({ code: 0, out: `${APP_VERSION}\n` });
     }
   });
 
   test.skipIf(!nodeWorks)("runs through its shebang without an explicit interpreter", async () => {
     const proc = start([bundle, "version"], tmp("shebang"));
     const [code, out] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
-    expect({ code, out }).toEqual({ code: 0, out: "0.1.0\n" });
+    expect({ code, out }).toEqual({ code: 0, out: `${APP_VERSION}\n` });
   });
 
   test.skipIf(!nodeWorks)("the bundle validates a config under node and reports its problems", async () => {
@@ -219,7 +220,7 @@ describe("the real entry point", () => {
     fs.symlinkSync(path.join(libexec, "index.js"), path.join(bin, "outline-sync"));
     const proc = start([path.join(bin, "outline-sync"), "version"], tmp("brew-run"));
     const [code, out] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
-    expect({ code, out }).toEqual({ code: 0, out: "0.1.0\n" });
+    expect({ code, out }).toEqual({ code: 0, out: `${APP_VERSION}\n` });
   });
 
   test("validate exits 0 for a good config in the working directory", async () => {

@@ -240,7 +240,7 @@ describe("runCli", () => {
     test("the help lists exactly the commands that exist", async () => {
       const result = await harness({ loadConfig }).run("--help");
       const listed = result.out.split("Commands:")[1]?.split("\n").filter((line) => line.startsWith("  "));
-      expect(listed?.map((line) => line.trim().split(/\s+/)[0])).toEqual(["start", "sync", "status", "doctor", "validate", "webhook", "menubar", "version", "config", "help"]);
+      expect(listed?.map((line) => line.trim().split(/\s+/)[0])).toEqual(["start", "sync", "reload", "status", "doctor", "validate", "webhook", "menubar", "systemd", "version", "config", "help"]);
     });
 
     test("the help lists the flags each command accepts", async () => {
@@ -264,6 +264,7 @@ describe("runCli", () => {
       const install = await run("menubar", "install", "--help");
       expect(install.out).toContain("--dest <dir>");
       expect(install.out).toContain("without launchd");
+      expect(install.out).toContain("--no-daemon");
       const webhook = await run("webhook", "--help");
       expect(webhook.out).toContain("register");
     });
@@ -359,7 +360,7 @@ describe("runCli", () => {
   describe("buildProgram", () => {
     test("every command reports a usage error through runCli instead of ending the process", async () => {
       const { run } = harness({ loadConfig });
-      for (const argv of [[], ["--nope"], ["validate", "--nope"], ["version", "extra"], ["config", "--nope"], ["config", "show", "--nope"], ["status", "--nope"], ["doctor", "--nope"], ["webhook"], ["webhook", "register", "--nope"], ["menubar"], ["menubar", "install", "--nope"], ["menubar", "uninstall", "--nope"]]) {
+      for (const argv of [[], ["--nope"], ["validate", "--nope"], ["version", "extra"], ["config", "--nope"], ["config", "show", "--nope"], ["status", "--nope"], ["reload", "--nope"], ["doctor", "--nope"], ["webhook"], ["webhook", "register", "--nope"], ["menubar"], ["menubar", "install", "--nope"], ["menubar", "uninstall", "--nope"]]) {
         const result = await run(...argv);
         expect(result.code, argv.join(" ")).toBe(EXIT_FAILURE);
         expect(result.out, argv.join(" ")).toBe("");
@@ -427,7 +428,7 @@ describe("status, doctor, webhook register and menubar through the CLI", () => {
 
   function rig(extra: Partial<CliServices> = {}) {
     const calls: Call[] = [];
-    const codes: Record<string, number> = { status: 0, doctor: 0, register: 0, install: 0, uninstall: 0 };
+    const codes: Record<string, number> = { status: 0, doctor: 0, register: 0, install: 0, uninstall: 0, reload: 0 };
     const note =
       (command: string): LoadedRunner<object> =>
       (loaded, _io, options) =>
@@ -435,6 +436,7 @@ describe("status, doctor, webhook register and menubar through the CLI", () => {
     const services: CliServices = {
       loadConfig,
       status: note("status"),
+      reload: note("reload"),
       doctor: note("doctor"),
       registerWebhook: note("register"),
       menubar: (action) => note(action),
@@ -463,6 +465,7 @@ describe("status, doctor, webhook register and menubar through the CLI", () => {
     const services: CliServices = { loadConfig: (options: LoadOptions) => loadConfig({ runtime: MAC, cwd: dir, env: ENV_WITH_SECRETS, ...options }) };
     const { calls, codes, run } = rig(services);
     expect((await run("--config", file, "status")).code).toBe(EXIT_OK);
+    expect((await run("reload", "--config", file)).code).toBe(EXIT_OK);
     expect((await run("doctor", "--config", file)).code).toBe(EXIT_OK);
     expect((await run("doctor", "--online", "--config", file)).code).toBe(EXIT_OK);
     expect((await run("webhook", "register", "--config", file)).code).toBe(EXIT_OK);
@@ -470,22 +473,27 @@ describe("status, doctor, webhook register and menubar through the CLI", () => {
     expect((await run("menubar", "uninstall", "--dest", dir, "--config", file)).code).toBe(EXIT_OK);
     expect(calls.map((call) => [call.command, call.options])).toEqual([
       ["status", {}],
+      ["reload", {}],
       ["doctor", { online: false }],
       ["doctor", { online: true }],
       ["register", {}],
-      ["install", { dest: dir }],
+      ["install", { dest: dir, noDaemon: false }],
       ["uninstall", { dest: dir }],
     ]);
     for (const call of calls) {
       expect(call.configPath).toBe(file);
       expect(call.options).not.toHaveProperty("config");
     }
+    expect((await run("menubar", "install", "--no-daemon", "--config", file)).code).toBe(EXIT_OK);
+    expect(calls.at(-1)?.options).toEqual({ noDaemon: true });
 
     codes.status = 1;
+    codes.reload = 1;
     codes.doctor = 2;
     codes.register = 1;
     codes.install = 1;
     expect((await run("status", "--config", file)).code).toBe(EXIT_FAILURE);
+    expect((await run("reload", "--config", file)).code).toBe(EXIT_FAILURE);
     expect((await run("doctor", "--config", file)).code).toBe(2);
     expect((await run("webhook", "register", "--config", file)).code).toBe(EXIT_FAILURE);
     expect((await run("menubar", "install", "--config", file)).code).toBe(EXIT_FAILURE);
@@ -515,6 +523,28 @@ describe("status, doctor, webhook register and menubar through the CLI", () => {
     }
   });
 
+  test("systemd install and uninstall reach their seam with the loaded config, and the exit code is the service's", async () => {
+    const dir = tmp("wiring-systemd");
+    const file = writeConfig(dir, MINIMAL_YAML);
+    const calls: Call[] = [];
+    const codes: Record<string, number> = {};
+    const note =
+      (action: "install" | "uninstall"): LoadedRunner<object> =>
+      (loaded, _io, options) =>
+        (calls.push({ command: action, configPath: loaded.configPath, options: { ...options } }), codes[action] ?? 0);
+    const { run } = awaited({ loadConfig: (options: LoadOptions) => loadConfig({ runtime: MAC, cwd: dir, env: ENV_WITH_SECRETS, ...options }), systemd: note });
+    expect((await run("systemd", "install", "--config", file)).code).toBe(EXIT_OK);
+    expect((await run("systemd", "uninstall", "--config", file)).code).toBe(EXIT_OK);
+    expect(calls.map((call) => [call.command, call.configPath, call.options])).toEqual([
+      ["install", file, {}],
+      ["uninstall", file, {}],
+    ]);
+    codes.install = 1;
+    codes.uninstall = 2;
+    expect((await run("systemd", "install", "--config", file)).code).toBe(EXIT_FAILURE);
+    expect((await run("systemd", "uninstall", "--config", file)).code).toBe(2);
+  });
+
   test("status really runs with no store behind it and exits 1; the real status line carries no secret", async () => {
     const dir = tmp("wiring-real");
     const file = writeConfig(dir, `${MINIMAL_YAML}storage:\n  sqlitePath: ./data/state.sqlite\n`);
@@ -528,9 +558,32 @@ describe("status, doctor, webhook register and menubar through the CLI", () => {
     new StatusFile(path.join(dir, "data", "status.json"), path.join(dir, "docs"), null).update({ state: "stopped", server: `admin:${FAKE_KEY}@127.0.0.1:1` });
     const shown = await run("status", "--config", file);
     expect(shown.code).toBe(EXIT_OK);
-    expect(shown.out).toMatch(/^outline-sync stopped\n  version 0\.1\.0\n/m);
+    expect(shown.out.split("\n").slice(0, 2)).toEqual(["outline-sync stopped", `  version ${APP_VERSION}`]);
     expect(shown.out).toContain(`  database   ${path.join(dir, "data", "state.sqlite")}`);
     noSecrets(shown.out, shown.err);
+  });
+
+  test("the real reload command with no daemon for the config says so and exits 1, taking no lock", async () => {
+    const dir = tmp("wiring-reload");
+    const file = writeConfig(dir, `${MINIMAL_YAML}storage:\n  sqlitePath: ./data/state.sqlite\n`);
+    const services: CliServices = { loadConfig: (options: LoadOptions) => loadConfig({ runtime: MAC, cwd: dir, env: ENV_WITH_SECRETS, ...options }) };
+    const { run } = rig({ ...services, reload: undefined });
+    const result = await run("reload", "--config", file);
+    expect(result.code).toBe(EXIT_FAILURE);
+    expect(result.out).toBe("");
+    expect(result.err).toBe('outline-sync: no running daemon for this config; a one-shot "outline-sync sync" picks the file up on its own\n');
+    expect(fs.existsSync(path.join(dir, "data"))).toBe(false);
+  });
+
+  test("the real reload command with a broken config exits 2 before anything is signalled", async () => {
+    const dir = tmp("wiring-reload-broken");
+    writeConfig(dir, "sync:\n  targets: []\n");
+    const { calls, run } = rig({ loadConfig: (options: LoadOptions) => loadConfig({ runtime: MAC, cwd: dir, env: ENV_WITH_SECRETS, ...options }), reload: undefined });
+    const result = await run("reload");
+    expect(result.code).toBe(2);
+    expect(result.out).toBe("");
+    expect(result.err).toContain("at least one target is required");
+    expect(calls).toEqual([]);
   });
 
   test("doctor really runs offline with --config and prints one line per check plus a summary", async () => {
@@ -555,7 +608,7 @@ describe("status, doctor, webhook register and menubar through the CLI", () => {
     const result = await run("webhook", "register", "--config", file);
     expect(result.code).toBe(EXIT_FAILURE);
     expect(result.out).toBe("");
-    expect(result.err).toBe(`outline-sync: server.host is "0.0.0.0", which names every interface; Outline needs one address to POST to. Set server.host to the address Outline will call, such as this machine's LAN address, or pass that address with --url\n`);
+    expect(result.err).toBe(`outline-sync: server.host is "0.0.0.0", which names every interface, not one address Outline can POST to. Set 0.0.0.0 only when this app runs in a container, and give the machine's reachable address (its LAN IP or host name) to "webhook register --url" instead (DOCKER.md). Outside a container, set server.host to this machine's reachable address, such as its LAN IP.\n`);
   });
 
   test("webhook register --url reaches its service, and a bad address is refused with exit 1 and nothing asked of Outline", async () => {

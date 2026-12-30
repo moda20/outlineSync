@@ -33,6 +33,13 @@ rmSync(staging, { recursive: true, force: true });
 mkdirSync(path.join(staging, "dist", "menubar"), { recursive: true });
 copyFileSync(path.join(DIST, "index.js"), path.join(staging, "dist", "index.js"));
 copyFileSync(path.join(DIST, "menubar", "main.swift"), path.join(staging, "dist", "menubar", "main.swift"));
+// A dist built inside the image has no systemd template: the build context carries no deploy/
+// folder, and build.ts leaves the copy out for the same reason.
+const unitTemplate = path.join(DIST, "systemd", "outlineSync.service.example");
+if (existsSync(unitTemplate)) {
+  mkdirSync(path.join(staging, "dist", "systemd"), { recursive: true });
+  copyFileSync(unitTemplate, path.join(staging, "dist", "systemd", "outlineSync.service.example"));
+}
 // The marker tells Node the bundle is ESM in a folder that has no package.json of its own.
 writeFileSync(path.join(staging, "dist", "package.json"), `${JSON.stringify({ type: "module", private: true }, null, 2)}\n`);
 mkdirSync(path.join(staging, "examples"), { recursive: true });
@@ -53,5 +60,5 @@ const sha256 = createHash("sha256").update(readFileSync(tarball)).digest("hex");
 writeFileSync(`${tarball}.sha256`, `${sha256}  ${path.basename(tarball)}\n`);
 console.log(`dist/${NAME}.tar.gz`);
 console.log(`sha256 ${sha256}`);
-console.log(`npm  ${path.basename(npmTarball)}  (local only; the release workflow does not publish to npm)`);
-console.log(`brew pushing tag v${version} makes the release workflow attach ${NAME}.tar.gz and put its sha256 in the release body; copy that sha256 into deploy/homebrew/Formula/outline-sync-cli.rb`);
+console.log(`npm  ${path.basename(npmTarball)}  (the release workflow's publish-npm job publishes this tarball to the npm registry)`);
+console.log(`pushing tag v${version} runs the release workflow: publish-npm publishes ${path.basename(npmTarball)} to npm (a version already on npm is left alone), publish-image pushes the container image, and the release job attaches ${NAME}.tar.gz with its sha256 in the release body; copy that sha256 into deploy/homebrew/Formula/outline-sync-cli.rb`);

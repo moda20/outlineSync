@@ -11,7 +11,9 @@ import { OutlineError } from "../outline/errors";
 import { describeTarget, resolveTargets, TargetResolutionError, whereTargetWrites, type Resolution } from "../sync/resolve";
 import { APP_VERSION } from "../version";
 import { runDoctor, type DoctorOptions } from "../app/doctor";
+import { runReload, type ReloadOptions } from "../app/reload";
 import { runStatus, type StatusOptions } from "../app/show-status";
+import { defaultSystemdEnvironment, installSystemd, uninstallSystemd, type SystemdCommandOptions, type SystemdServices } from "../app/systemd";
 import { runWebhookRegister, type WebhookOptions } from "../app/webhook";
 import { defaultMenubarEnvironment, installMenubar, spawnRunner, uninstallMenubar, type MenubarCommandOptions, type MenubarServices } from "../app/menubar";
 
@@ -43,11 +45,13 @@ export interface CliServices {
   readonly sync?: CommandRunner | undefined;
   readonly start?: CommandRunner | undefined;
   readonly checkTargets?: CommandRunner | undefined;
+  readonly reload?: LoadedRunner<ReloadOptions> | undefined;
   readonly status?: LoadedRunner<StatusOptions> | undefined;
   readonly doctor?: LoadedRunner<DoctorOptions> | undefined;
   readonly registerWebhook?: LoadedRunner<WebhookOptions> | undefined;
   // Adds an action; the platform decides whether the command applies at all.
   readonly menubar?: ((action: "install" | "uninstall") => LoadedRunner<MenubarCommandOptions>) | undefined;
+  readonly systemd?: ((action: "install" | "uninstall") => LoadedRunner<SystemdCommandOptions>) | undefined;
 }
 
 const defaultServices: CliServices = { loadConfig };
@@ -83,12 +87,14 @@ export function buildProgram(io: CliIO, services: CliServices): Command {
     if (code !== EXIT_OK) throw new CommandExit(code);
   };
   const menubarServices = (): MenubarServices => ({ environment: { ...defaultMenubarEnvironment(), platform: services.platform ?? process.platform }, run: spawnRunner });
+  const systemdServices = (): SystemdServices => ({ environment: { ...defaultSystemdEnvironment(), platform: services.platform ?? process.platform }, run: spawnRunner });
 
   program
     .command("start")
     .description("Receive webhooks and keep the files in sync until stopped")
     .action(async function (this: Command) {
-      finish(await (services.start ?? runStart)(loadedBy(this).config, io));
+      const loaded = loadedBy(this);
+      finish(await (services.start ?? runStart)(loaded.config, io, { configPath: loaded.configPath, envRefs: loaded.envRefs }));
     });
 
   program
@@ -96,6 +102,13 @@ export function buildProgram(io: CliIO, services: CliServices): Command {
     .description("Sync every target once, print a summary and exit")
     .action(async function (this: Command) {
       finish(await (services.sync ?? runSync)(loadedBy(this).config, io));
+    });
+
+  program
+    .command("reload")
+    .description("Tell the running daemon to re-read the config file")
+    .action(async function (this: Command) {
+      finish(await (services.reload ?? runReload)(loadedBy(this), io, {}));
     });
 
   program
@@ -128,7 +141,7 @@ export function buildProgram(io: CliIO, services: CliServices): Command {
     .description("Manage the webhook Outline sends to this app")
     .command("register")
     .description("Create the webhook in Outline, or repair it")
-    .option("--url <address>", "The address for Outline to POST to, instead of the one made from server.host and server.port (needed when server.host is 0.0.0.0)")
+    .option("--url <address>", "The address for Outline to POST to, instead of the one made from server.host and server.port (needed when server.host is 0.0.0.0, such as in a container)")
     .action(async function (this: Command, options: OptionValues) {
       const run = services.registerWebhook ?? runWebhookRegister;
       const url = typeof options.url === "string" ? options.url : undefined;
@@ -140,10 +153,11 @@ export function buildProgram(io: CliIO, services: CliServices): Command {
     .command("install")
     .description("Compile the helper and make it start at login (macOS)")
     .option("--dest <dir>", "Install into this folder only, without launchd")
+    .option("--no-daemon", "Install only the menu bar helper, not the background daemon")
     .action(async function (this: Command, options: OptionValues) {
       const dest = typeof options.dest === "string" && options.dest.trim() !== "" ? options.dest : undefined;
       const run = services.menubar?.("install") ?? ((loaded, output, opts) => installMenubar(loaded, output, opts, menubarServices()));
-      finish(await run(loadedBy(this), io, { dest }));
+      finish(await run(loadedBy(this), io, { dest, noDaemon: options.daemon === false }));
     });
   menubar
     .command("uninstall")
@@ -153,6 +167,22 @@ export function buildProgram(io: CliIO, services: CliServices): Command {
       const dest = typeof options.dest === "string" && options.dest.trim() !== "" ? options.dest : undefined;
       const run = services.menubar?.("uninstall") ?? ((loaded, output, opts) => uninstallMenubar(loaded, output, opts, menubarServices()));
       finish(await run(loadedBy(this), io, { dest }));
+    });
+
+  const systemd = program.command("systemd").description("Install or remove the systemd user service (Linux)");
+  systemd
+    .command("install")
+    .description("Set up the daemon as a systemd user service and start it")
+    .action(async function (this: Command) {
+      const run = services.systemd?.("install") ?? ((loaded, output, opts) => installSystemd(loaded, output, opts, systemdServices()));
+      finish(await run(loadedBy(this), io, {}));
+    });
+  systemd
+    .command("uninstall")
+    .description("Stop the service and remove its unit file")
+    .action(async function (this: Command) {
+      const run = services.systemd?.("uninstall") ?? ((loaded, output, opts) => uninstallSystemd(loaded, output, opts, systemdServices()));
+      finish(await run(loadedBy(this), io, {}));
     });
 
   program.command("version").description("Print the version").action(() => io.out(`${APP_VERSION}\n`));

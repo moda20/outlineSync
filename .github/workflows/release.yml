@@ -5,17 +5,15 @@ name: release
 # action is pinned to a full commit SHA, and the actions' default caches are switched off, so a
 # release build starts from the same lockfile a fresh clone would.
 #
-# Three jobs run per tag, verify first, so nothing is published before the version has passed the
+# Four jobs run per tag, verify first, so nothing is published before the version has passed the
 # full gate. verify runs the guards, the test suite, the packaging and the bundle extracted
-# from the tarball under Node, and publishes nothing — it only uploads the tarball it
-# validated as an artifact.
+# from both tarballs under Node, and publishes nothing — it only uploads the tarballs it
+# validated as artifacts.
 # publish-image, which needs verify, builds the repository Dockerfile for linux/amd64 and
 # linux/arm64 and pushes it to the GitHub Container Registry as the version tag and, when this
-# tag is the newest one, as latest; it also refuses to finish while the package is private, so
-# the first release fails once until the one-time visibility setting is flipped. release, which
-# needs both, downloads the exact artifact verify validated and creates the GitHub release whose
-# Docker line points at the freshly pushed image — a re-run of the release job alone re-downloads
-# the same tarball instead of building a new one with a different sha256.
+# tag is the newest one, as latest; ublish-npm,
+# which also needs verify, publishes the npm tarball to the npm registry with trusted publishing:
+
 on:
   push:
     tags:
@@ -113,6 +111,27 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+      # The npm tarball gets the same treatment: extracted the way an install lays it out
+      # (everything under package/) and run under Node, before publish-npm publishes it.
+      - name: Run the npm tarball the way a user would
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p 'require("./package.json").version')"
+          LAYOUT="$(mktemp -d)"
+          tar -xzf "dist/outline-sync-cli-${VERSION}.tgz" -C "${LAYOUT}"
+          OUTPUT="$(node "${LAYOUT}/package/dist/index.js" version)"
+          if [ "${OUTPUT}" != "${VERSION}" ]; then
+            echo "::error::the bundle extracted from the npm tarball printed '${OUTPUT}' where '${VERSION}' was expected"
+            exit 1
+          fi
+
+      - name: Upload the npm tarball the step above validated
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: npm-tarball
+          path: dist/*.tgz
+          if-no-files-found: error
+
   publish-image:
     needs: verify
     runs-on: ubuntu-24.04
@@ -207,8 +226,79 @@ jobs:
           echo "::error::the anonymous pull-token check for ghcr.io/${PACKAGE} returned the unexpected status '${STATUS}' rather than 200 or 403"
           exit 1
 
+  # Trusted publishing is npm's OIDC flow: the registry only accepts a publish from this exact
+  # workflow in this exact repository, the job's short-lived token leaves nothing to revoke, and
+  # provenance attestations are attached automatically.
+  # The job checks nothing out, installs no dependency and builds nothing: it only republishes
+  # the artifact verify packed from the tag, so no dependency code ever runs with registry
+  # credentials in reach. It needs npm 11.5.1 or later for the OIDC exchange, which the Node
+  # image is not guaranteed to bundle.
+  publish-npm:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download the tarball the verify job validated
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: npm-tarball
+          path: dist
+
+      # npm pack named the artifact from package.json, so the tarball's filename is this job's
+      # version check — there is no checkout here to read package.json from.
+      - name: Refuse tags that are not released versions
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::the tag '${TAG}' is not a released version: a release tag looks like v0.1.0, exactly v<major>.<minor>.<patch>"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          if [ ! -f "dist/outline-sync-cli-${VERSION}.tgz" ]; then
+            echo "::error::dist/outline-sync-cli-${VERSION}.tgz is missing: the tag does not match package.json's version, which is the name npm pack gave the tarball"
+            exit 1
+          fi
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Upgrade npm
+        run: npm install -g npm@11
+
+      # An npm version is immutable — a name+version pair can never be republished, not even
+      # after an unpublish — so a re-run of this job must leave an already-published version
+      # alone instead of replacing it the way publish-image replaces a Docker tag.
+      - name: Skip versions that are already on npm
+        id: published
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if npm view "outline-sync-cli@${VERSION}" version >/dev/null 2>&1; then
+            echo "::notice::outline-sync-cli@${VERSION} is already published; npm versions are immutable, so it is left alone"
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "skip=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      # The ./ prefix is load-bearing: npm reads a bare dist/x.tgz as a GitHub repository
+      # shorthand and dies on a git lookup before it ever opens the file.
+      - name: Publish the tarball the verify job validated
+        if: steps.published.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          npm publish "./dist/outline-sync-cli-${VERSION}.tgz" --access public
+
   release:
-    needs: [verify, publish-image]
+    needs: [verify, publish-image, publish-npm]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -304,6 +394,8 @@ jobs:
             echo "[README — Quick start](https://github.com/${REPO}/blob/${TAG}/README.md#quick-start)"
             echo ""
             echo "Docker: \`docker pull ${IMAGE}:${VERSION}\` (or \`${IMAGE}:latest\`), or build it from the repository's Dockerfile — see [DOCKER.md](https://github.com/${REPO}/blob/${TAG}/DOCKER.md)."
+            echo ""
+            echo "npm: \`npm install -g outline-sync-cli@${VERSION}\`."
             echo ""
             echo "## sha256"
             echo ""

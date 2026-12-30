@@ -41,6 +41,11 @@ export const StatusSnapshotSchema = z.object({
   syncRoot: text,
   server: nullableText,
   logFile: nullableText,
+  configFile: nullableText,
+  configSha: nullableText,
+  configLoadedAt: nullableText,
+  // A file from before the flag existed says nothing; undefined counts as false.
+  restartPending: z.boolean().optional().catch(undefined),
 });
 
 export type StatusSnapshot = z.output<typeof StatusSnapshotSchema>;

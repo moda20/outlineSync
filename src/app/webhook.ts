@@ -44,7 +44,7 @@ export interface WebhookOptions {
 export const BAD_WEBHOOK_URL_MESSAGE =
   'outline-sync: --url must be one full http or https address, such as http://192.168.1.10:48127/webhook, with a port from 1 to 65535 or none. Not allowed: a user name or password, a query string, "#", whitespace, a control character, or a trailing "/"\n';
 export const WILDCARD_URL_MESSAGE =
-  "outline-sync: --url names every interface, so it is no address Outline can POST to. Give the one address Outline will call, such as this machine's LAN address\n";
+  "outline-sync: --url names every interface, so it is no address Outline can POST to. Give the one reachable address of the machine Outline will call, such as its LAN IP. Inside a container that is the host machine's address, not the container's own 0.0.0.0.\n";
 
 // The address Outline must POST to. An IPv6 literal is bracketed, as a URL needs.
 export function webhookUrlFor(server: { readonly host: string; readonly port: number }): string {
@@ -167,7 +167,7 @@ export async function runWebhookRegister(loaded: LoadedConfig, io: CommandOutput
 function addressFromConfig(io: CommandOutput, server: { readonly host: string; readonly port: number }): string | undefined {
   if (isWildcardHost(server.host)) {
     io.err(
-      `outline-sync: server.host is "${server.host}", which names every interface; Outline needs one address to POST to. Set server.host to the address Outline will call, such as this machine's LAN address, or pass that address with --url\n`,
+      `outline-sync: server.host is "${server.host}", which names every interface, not one address Outline can POST to. Set 0.0.0.0 only when this app runs in a container, and give the machine's reachable address (its LAN IP or host name) to "webhook register --url" instead (DOCKER.md). Outside a container, set server.host to this machine's reachable address, such as its LAN IP.\n`,
     );
     return undefined;
   }

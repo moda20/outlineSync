@@ -37,6 +37,14 @@ export interface Status {
   server: string | null;
   // Where the log is written; null when it goes to standard output.
   readonly logFile: string | null;
+  // The config file the app applied, and which version of it: a helper compares the sha with the
+  // file on disk to say whether the running app is behind it. Null when it knows none.
+  configFile: string | null;
+  configSha: string | null;
+  configLoadedAt: string | null;
+  // True after a reload that left restart-only fields unapplied: the file's sha alone no longer
+  // says the running app and the file agree, so a helper must not call the config current.
+  restartPending: boolean;
 }
 
 // The status file lives next to the database, which is the platform's data folder unless the config says otherwise.
@@ -76,6 +84,10 @@ export class StatusFile {
       syncRoot,
       server: null,
       logFile,
+      configFile: null,
+      configSha: null,
+      configLoadedAt: null,
+      restartPending: false,
     };
   }
 

@@ -32,6 +32,10 @@ describe("StatusFile", () => {
       syncRoot: "/srv/docs",
       server: null,
       logFile: LOG,
+      configFile: null,
+      configSha: null,
+      configLoadedAt: null,
+      restartPending: false,
     });
     expect(fs.existsSync(file)).toBe(false);
   });
@@ -55,6 +59,10 @@ describe("StatusFile", () => {
       syncRoot: "/srv/docs",
       server: "127.0.0.1:48127",
       logFile: LOG,
+      configFile: null,
+      configSha: null,
+      configLoadedAt: null,
+      restartPending: false,
     });
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     expect(fs.readdirSync(path.dirname(file))).toEqual(["status.json"]);
@@ -91,8 +99,10 @@ describe("StatusFile", () => {
 
   test("an update merges into the current status and keeps the fields it did not name", () => {
     const status = new StatusFile(path.join(tmp("fixed"), "status.json"), "/srv/docs", LOG);
-    status.update({ state: "running" });
-    expect(status.value).toMatchObject({ state: "running", app: "outlineSync", version: APP_VERSION, syncRoot: "/srv/docs", logFile: LOG, pid: process.pid, docs: 0 });
+    status.update({ state: "running", restartPending: true });
+    expect(status.value).toMatchObject({ state: "running", app: "outlineSync", version: APP_VERSION, syncRoot: "/srv/docs", logFile: LOG, pid: process.pid, docs: 0, restartPending: true });
+    status.update({ heartbeatAt: T0 });
+    expect(status.value).toMatchObject({ restartPending: true, heartbeatAt: T0 });
   });
 
   test("statusPathFor is the status file next to a database, and the masked config lies next to it", () => {

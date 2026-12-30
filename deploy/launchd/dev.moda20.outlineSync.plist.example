@@ -30,6 +30,8 @@
     <string>/opt/homebrew/bin/node</string>
     <string>/Users/USER/outlineSync/dist/index.js</string>
     <string>start</string>
+    <string>--config</string>
+    <string>/Users/USER/outlineSync/config.yaml</string>
   </array>
 
   <!-- The folder that holds config.yaml and .env. Relative paths in config.yaml count from here. -->
@@ -42,20 +44,24 @@
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
   </dict>
 
-  <!-- Start at load (and at login); start again whenever the app stops. -->
+  <!-- Start at load (and at login). A clean stop exits 0 and stays stopped; a crash is started again. -->
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <!-- Wait this many seconds between restarts, so a crash does not loop at full speed. -->
   <key>ThrottleInterval</key>
   <integer>10</integer>
 
-  <!-- The app writes its own rotated log (~/Library/Logs/outlineSync); these only catch what it
-       prints before its log is open, and why launchd itself refused to start it. -->
+  <!-- The app writes its own rotated log (~/Library/Logs/outlineSync); these go beside it and only
+       catch what the app prints before its log is open, and why launchd itself refused to start
+       it. /tmp would be shared between users and wiped at boot. -->
   <key>StandardOutPath</key>
-  <string>/tmp/outlineSync.launchd.out.log</string>
+  <string>/Users/USER/Library/Logs/outlineSync.launchd.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/outlineSync.launchd.err.log</string>
+  <string>/Users/USER/Library/Logs/outlineSync.launchd.err.log</string>
 </dict>
 </plist>

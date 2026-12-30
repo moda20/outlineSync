@@ -296,7 +296,7 @@ describe("runStart", () => {
       lastSync: { trigger: "startup", docsWritten: 2, errors: 0 },
     });
     expect(Object.keys(status).sort()).toEqual(
-      ["app", "collections", "docs", "heartbeatAt", "lastSync", "lastSyncAt", "logFile", "pid", "server", "startedAt", "state", "syncRoot", "version"].sort(),
+      ["app", "collections", "configFile", "configLoadedAt", "configSha", "docs", "heartbeatAt", "lastSync", "lastSyncAt", "logFile", "pid", "restartPending", "server", "startedAt", "state", "syncRoot", "version"].sort(),
     );
     expect(status.logFile).toBe(path.join(a.dir, "logs", "app.log"));
     // Read again: the matcher above leaves the compared object changed.

@@ -203,7 +203,7 @@ describe("webhook register", () => {
       const before = routes.calls.length;
       expect(await runWebhookRegister(wildcard.loaded, wildcard.out.io, options)).toBe(1);
       expect(wildcard.out.out()).toBe("");
-      expect(wildcard.out.err()).toMatch(/^outline-sync: server\.host is "0\.0\.0\.0", which names every interface; Outline needs one address to POST to\./);
+      expect(wildcard.out.err()).toMatch(/^outline-sync: server\.host is "0\.0\.0\.0", which names every interface, not one address Outline can POST to\./);
       expect(routes.calls.length).toBe(before);
     } finally {
       routes.restore();

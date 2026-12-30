@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, test } from "bun:test";
+import { sha256 } from "../../src/sync/files";
+import { APP_VERSION } from "../../src/version";
 import { FAKE_KEY, FAKE_SECRET, outlineSignature, PROJECT_ROOT, useTempDirs, waitFor, writeConfig } from "../helpers";
 import { API_ORIGIN, collection, document, type OutlineState } from "../fixtures/outline-api";
 
@@ -171,7 +173,7 @@ describe("the real entry point, with Outline answered from memory", () => {
       const [code, out, err] = await Promise.all([child.exited, child.stdout, child.stderr]);
       expect(code).toBe(0);
       expect(err).toBe("");
-      expect(out).toContain(`outline-sync 0.1.0 starting (process ${child.pid})\n`);
+      expect(out).toContain(`outline-sync ${APP_VERSION} starting (process ${child.pid})\n`);
       expect(out).toContain(`  webhooks  http://127.0.0.1:${Number(String(status(dir).server).split(":")[1])}/webhook\n`);
       expect(out).toContain("  outline   https://outline.example.com\n");
       expect(status(dir)).toMatchObject({ state: "stopped", docs: 2, lastSync: { trigger: "startup" } });
@@ -181,6 +183,67 @@ describe("the real entry point, with Outline answered from memory", () => {
       noSecrets(out, err, fs.readFileSync(path.join(dir, "logs", "app.log"), "utf8"));
     });
   }
+
+  test("start reloads its config on SIGHUP, reconciles on SIGUSR1, and still stops cleanly", async () => {
+    const dir = fixture(tmp("signals"));
+    const TEAM = collection(2, "Team");
+    fs.writeFileSync(path.join(dir, "outline.json"), JSON.stringify({ collections: [PERSONAL, TEAM], documents: [...outlineState().documents, document(3, "Plan.md", TEAM.id, "the plan")] }));
+    const child = launch(["start"], dir, path.join(dir, "outline.json"));
+    try {
+      await waitFor(() => status(dir).state === "running", "the app to come up", 15_000);
+      const port = Number(String(status(dir).server).split(":")[1]);
+      await waitFor(() => fs.existsSync(path.join(dir, "docs", "Personal", "Agents.md")), "the start-up sync", 10_000);
+
+      writeConfig(
+        dir,
+        [
+          "server:",
+          "  webhookSecret: ${OUTLINE_WEBHOOK_SECRET}",
+          `  port: ${port}`,
+          "outline:",
+          "  apiKey: ${OUTLINE_API_KEY}",
+          `  baseUrl: ${API_ORIGIN}`,
+          "sync:",
+          "  rootDir: ./docs",
+          "  debounceMs: 50",
+          "  targets:",
+          "    - kind: collection",
+          "      collection: Personal",
+          "    - kind: collection",
+          "      collection: Team",
+          "storage:",
+          "  sqlitePath: ./data/state.sqlite",
+          "log:",
+          "  level: debug",
+          "  dir: ./logs",
+          "  maxSize: 1m",
+          "  keepFiles: 2",
+          "",
+        ].join("\n"),
+      );
+      const sha = sha256(fs.readFileSync(path.join(dir, "config.yaml")));
+      process.kill(child.pid, "SIGHUP");
+      await waitFor(() => status(dir).configSha === sha, "the daemon to confirm the reload", 10_000);
+      await waitFor(() => fs.existsSync(path.join(dir, "docs", "Team", "Plan.md")), "the new target to be synced", 10_000);
+      expect(status(dir)).toMatchObject({ state: "running", pid: child.pid, collections: 2 });
+
+      process.kill(child.pid, "SIGUSR1");
+      await waitFor(() => (status(dir).lastSync as { trigger: string }).trigger === "manual", "a manual pass", 10_000);
+    } catch (error) {
+      child.kill("SIGKILL");
+      const [out, err] = await Promise.all([child.stdout, child.stderr]);
+      throw new Error(`${String(error)}\n--- stdout ---\n${out}\n--- stderr ---\n${err}\n--- log ---\n${fs.existsSync(path.join(dir, "logs", "app.log")) ? fs.readFileSync(path.join(dir, "logs", "app.log"), "utf8") : "(none)"}`);
+    }
+    child.kill("SIGTERM");
+    const [code, out, err] = await Promise.all([child.exited, child.stdout, child.stderr]);
+    expect(code).toBe(0);
+    expect(err).toBe("");
+    expect(out).toContain(`outline-sync ${APP_VERSION} starting (process ${child.pid})\n`);
+    expect(fs.existsSync(path.join(dir, "docs", "Team", "Plan.md"))).toBe(true);
+    expect(status(dir)).toMatchObject({ state: "stopped", lastSync: { trigger: "manual" } });
+    expect(fs.existsSync(path.join(dir, "data", "outline-sync.lock"))).toBe(false);
+    noSecrets(out, err, fs.readFileSync(path.join(dir, "logs", "app.log"), "utf8"));
+  });
 
   test("a second copy on the same data folder is refused while the first runs, and accepted after", async () => {
     const dir = fixture(tmp("second"));

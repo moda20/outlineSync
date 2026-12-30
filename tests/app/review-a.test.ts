@@ -4,7 +4,7 @@ import { SqliteDatabase as Database } from "../../src/store/driver";
 import { describe, expect, test } from "bun:test";
 import { runCli } from "../../src/cli/program";
 import { runDoctor } from "../../src/app/doctor";
-import { installMenubar, spawnRunner, uninstallMenubar, BUNDLE_NAME, EXECUTABLE_NAME, LAUNCH_AGENT_LABEL, type MenubarEnvironment, type ProcessRunner } from "../../src/app/menubar";
+import { installMenubar, spawnRunner, uninstallMenubar, BUNDLE_NAME, EXECUTABLE_NAME, DAEMON_AGENT_LABEL, LAUNCH_AGENT_LABEL, type MenubarEnvironment, type ProcessRunner } from "../../src/app/menubar";
 import { runStatus } from "../../src/app/show-status";
 import { StatusFile, statusPathFor } from "../../src/app/status";
 import { runWebhookRegister } from "../../src/app/webhook";
@@ -129,7 +129,7 @@ function tools(answers: Record<string, { code: number | null; stderr?: string }>
   return { run, commands };
 }
 
-const MAC_ENV: MenubarEnvironment = { platform: "darwin", home: "/Users/tester", uid: 501, env: {} };
+const MAC_ENV: MenubarEnvironment = { platform: "darwin", home: "/Users/tester", uid: 501, env: {}, interpreter: "/opt/homebrew/bin/node", entry: "/Users/tester/outlineSync/dist/index.js" };
 
 describe("menubar install into a place it cannot write", () => {
   const tmp = useTempDirs();
@@ -172,7 +172,7 @@ describe("menubar install into a place it cannot write", () => {
     expect(recorded.commands[2]).toEqual(["swiftc", "-O", "-swift-version", "6", "-target", expect.stringMatching(/-apple-macos13\.0$/), expect.any(String), "-o", expect.stringMatching(/\/Contents\/MacOS\/OutlineSyncMenu$/)]);
     expect(recorded.commands[2]?.at(-1)?.startsWith(dest)).toBe(true);
     expect(recorded.commands[3]).toEqual(["codesign", "--force", "--sign", "-", staging]);
-    expect(fs.readdirSync(dest).sort()).toEqual([BUNDLE_NAME, `${LAUNCH_AGENT_LABEL}.plist`]);
+    expect(fs.readdirSync(dest).sort()).toEqual([BUNDLE_NAME, `${LAUNCH_AGENT_LABEL}.plist`, `${DAEMON_AGENT_LABEL}.plist`]);
     expect(fs.existsSync(path.join(dir, "pwned"))).toBe(false);
   });
 

@@ -4,10 +4,14 @@ import Foundation
 // The menu bar helper of outlineSync. It reads two files the app writes next to its database:
 // status.json says whether the app is running and how its last sync went, and config.safe.json
 // holds the configuration with its secrets already masked. Nothing else is opened, so nothing
-// here ever sees a secret.
+// here ever sees a secret. The helper can also control the daemon itself: a sync or a stop is a
+// signal to the process the status file names, and starting it, or changing whether it starts
+// at login, goes through launchctl for the daemon agent named by OUTLINESYNC_DAEMON_LABEL.
 //
 // With the argument --check it prints what the menu would show and exits, without creating a
-// status item. OUTLINESYNC_STATUS and OUTLINESYNC_SAFE_CONFIG name the two files.
+// status item. OUTLINESYNC_STATUS and OUTLINESYNC_SAFE_CONFIG name the two files. With
+// --action <sync|start|stop|autostart-on|autostart-off> it performs one of those controls
+// headlessly instead, printing result=ok or result=failed for a script or a test to read.
 
 let HEARTBEAT_STALE_SECONDS: TimeInterval = 60
 let MISSING_FILE_POLL_SECONDS: TimeInterval = 5
@@ -48,6 +52,11 @@ struct HelperPaths {
         let folder = (status as NSString).deletingLastPathComponent
         return HelperPaths(status: status, safeConfig: environment["OUTLINESYNC_SAFE_CONFIG"] ?? folder + "/config.safe.json")
     }
+}
+
+func daemonAgentLabel(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+    guard let label = environment["OUTLINESYNC_DAEMON_LABEL"], !label.isEmpty else { return nil }
+    return label
 }
 
 // The app writes "2026-12-24T10:00:00.000Z"; a date without the fraction is accepted too.
@@ -153,6 +162,21 @@ enum Health {
         case .neverRan: return nil
         }
     }
+
+    var isRunning: Bool {
+        guard case .running = self else { return false }
+        return true
+    }
+
+    // The pid to signal: a state that names a process the system still reports as alive.
+    var livePid: Int32? {
+        switch self {
+        case let .running(pid, _, _), let .starting(pid), let .unresponsive(pid, _):
+            return pid
+        case .stopped, .gone, .noProcess, .unreadable, .neverRan:
+            return nil
+        }
+    }
 }
 
 func documentsLine(_ status: SyncStatus?) -> String {
@@ -194,9 +218,88 @@ func configurationText(at path: String) -> String {
     return (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
 }
 
+// Running launchctl, and the daemon controls built on it that the menu items and the --action
+// mode share: every control takes exactly what it needs (a pid, a label, a uid) and returns nil
+// on success or one line saying what went wrong.
+func launchctl(_ arguments: [String]) -> (code: Int32, text: String)? {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    process.arguments = arguments
+    let output = Pipe()
+    let errors = Pipe()
+    process.standardOutput = output
+    process.standardError = errors
+    do {
+        try process.run()
+    } catch {
+        return nil
+    }
+    process.waitUntilExit()
+    let text = (String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "")
+        + (String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "")
+    return (process.terminationStatus, text)
+}
+
+func lastLine(of text: String) -> String? {
+    for line in text.split(separator: "\n").reversed() {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if !trimmed.isEmpty { return trimmed }
+    }
+    return nil
+}
+
+func syncNow(pid: Int32) -> String? {
+    if kill(pid, SIGUSR1) != 0 {
+        return "cannot signal process \(pid) (\(String(cString: strerror(errno))))"
+    }
+    return nil
+}
+
+func stopDaemon(pid: Int32) -> String? {
+    if kill(pid, SIGTERM) != 0 {
+        return "cannot signal process \(pid) (\(String(cString: strerror(errno))))"
+    }
+    return nil
+}
+
+func startDaemon(uid: uid_t, label: String) -> String? {
+    guard let result = launchctl(["kickstart", "-k", "gui/\(uid)/\(label)"]) else {
+        return "launchctl could not be run"
+    }
+    if result.code != 0 {
+        return lastLine(of: result.text) ?? "launchctl kickstart failed"
+    }
+    return nil
+}
+
+// launchctl print-disabled answers with one quoted label per line, as "\"label\" => enabled" or
+// "\"label\" => disabled". A label it does not list at all has never been disabled, so it is on.
+func autostartEnabled(uid: uid_t, label: String) -> Bool? {
+    guard let result = launchctl(["print-disabled", "gui/\(uid)"]), result.code == 0 else { return nil }
+    for raw in result.text.split(separator: "\n") {
+        let line = raw.trimmingCharacters(in: .whitespaces)
+        guard line.hasPrefix("\"\(label)\"") else { continue }
+        if line.contains("=> disabled") || line.contains("=> true") { return false }
+        if line.contains("=> enabled") || line.contains("=> false") { return true }
+    }
+    return true
+}
+
+func setAutostart(uid: uid_t, label: String, enabled: Bool) -> String? {
+    let verb = enabled ? "enable" : "disable"
+    guard let result = launchctl([verb, "gui/\(uid)/\(label)"]) else {
+        return "launchctl could not be run"
+    }
+    if result.code != 0 {
+        return lastLine(of: result.text) ?? "launchctl \(verb) failed"
+    }
+    return nil
+}
+
 @MainActor
 final class MenuBarHelper: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let paths: HelperPaths
+    private let daemonLabel: String?
     private var statusItem: NSStatusItem?
     private var watcher: DispatchSourceFileSystemObject?
     private var poll: DispatchSourceTimer?
@@ -204,8 +307,9 @@ final class MenuBarHelper: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var window: NSWindow?
     private var textView: NSTextView?
 
-    init(paths: HelperPaths) {
+    init(paths: HelperPaths, daemonLabel: String?) {
         self.paths = paths
+        self.daemonLabel = daemonLabel
         super.init()
     }
 
@@ -239,6 +343,16 @@ final class MenuBarHelper: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(menu, lastSyncLine(status))
         add(menu, logLine(status))
         menu.addItem(.separator())
+        menu.addItem(enabledItem("Sync Now", #selector(syncNow), health.isRunning))
+        menu.addItem(enabledItem("Start outlineSync", #selector(startDaemon), !health.isRunning && daemonLabel != nil))
+        // Stop also covers a starting or unresponsive daemon: livePid names any process the
+        // system still reports, and a hung one can only be stopped, not synced.
+        menu.addItem(enabledItem("Stop outlineSync", #selector(stopDaemon), health.livePid != nil))
+        menu.addItem(.separator())
+        let login = enabledItem("Start at Login", #selector(toggleAutostart), daemonLabel != nil)
+        login.state = startsAtLogin ? .on : .off
+        menu.addItem(login)
+        menu.addItem(.separator())
         menu.addItem(item("Show Configuration…", #selector(showConfiguration)))
         menu.addItem(item("Quit Helper", #selector(quit)))
     }
@@ -256,6 +370,40 @@ final class MenuBarHelper: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func quit() {
         NSApp.terminate(nil)
+    }
+
+    @objc private func syncNow() {
+        runDaemonAction("sync")
+    }
+
+    @objc private func startDaemon() {
+        runDaemonAction("start")
+    }
+
+    @objc private func stopDaemon() {
+        runDaemonAction("stop")
+    }
+
+    @objc private func toggleAutostart() {
+        runDaemonAction(startsAtLogin ? "autostart-off" : "autostart-on")
+    }
+
+    private func runDaemonAction(_ action: String) {
+        if let error = performAction(action, paths: paths, label: daemonLabel, uid: getuid()) {
+            showError(error)
+        }
+    }
+
+    private var startsAtLogin: Bool {
+        guard let daemonLabel else { return false }
+        return autostartEnabled(uid: getuid(), label: daemonLabel) ?? false
+    }
+
+    private func showError(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "outlineSync"
+        alert.informativeText = message
+        alert.runModal()
     }
 
     // The app replaces the status file rather than rewriting it, so after every change the old
@@ -359,10 +507,16 @@ final class MenuBarHelper: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func item(_ title: String, _ action: Selector?) -> NSMenuItem {
         return NSMenuItem(title: title, action: action, keyEquivalent: "")
     }
+
+    private func enabledItem(_ title: String, _ action: Selector, _ enabled: Bool) -> NSMenuItem {
+        let entry = item(title, action)
+        entry.isEnabled = enabled
+        return entry
+    }
 }
 
 // Prints what the menu would show, one "key=value" line each, for a check from a script or a test.
-func checkMode(_ paths: HelperPaths) -> Int32 {
+func checkMode(_ paths: HelperPaths, label: String?) -> Int32 {
     let (health, status) = Health.read(paths)
     var lines = ["state=\(health.name)", "title=\(health.title)"]
     if let detail = health.detail { lines.append("detail=\(detail)") }
@@ -378,18 +532,64 @@ func checkMode(_ paths: HelperPaths) -> Int32 {
         config = "\(paths.safeConfig) readable"
     }
     lines.append("config=\(config)")
+    lines.append("daemon=\(label ?? "none")")
+    if let label, let enabled = autostartEnabled(uid: getuid(), label: label) {
+        lines.append("autostart=\(enabled ? "enabled" : "disabled")")
+    } else {
+        lines.append("autostart=unknown")
+    }
     print(lines.joined(separator: "\n"))
     return 0
 }
 
+// The daemon controls by name: "sync" and "stop" signal the process the status file names,
+// "start" hands the daemon agent to launchctl, and "autostart-on" and "autostart-off" change
+// whether that agent starts at login.
+func performAction(_ action: String, paths: HelperPaths, label: String?, uid: uid_t) -> String? {
+    switch action {
+    case "sync", "stop":
+        guard let pid = Health.read(paths).health.livePid else { return "the daemon is not running" }
+        return action == "sync" ? syncNow(pid: pid) : stopDaemon(pid: pid)
+    case "start":
+        guard let label else { return "no daemon agent label" }
+        return startDaemon(uid: uid, label: label)
+    case "autostart-on", "autostart-off":
+        guard let label else { return "no daemon agent label" }
+        return setAutostart(uid: uid, label: label, enabled: action == "autostart-on")
+    default:
+        return "unknown action"
+    }
+}
+
+// Performs one daemon control headlessly, answering in a single result line.
+func actionMode(_ action: String, paths: HelperPaths, label: String?) -> Int32 {
+    if let error = performAction(action, paths: paths, label: label, uid: getuid()) {
+        print("result=failed error=\(oneLine(error))")
+        return 1
+    }
+    print("result=ok")
+    return 0
+}
+
+func oneLine(_ message: String) -> String {
+    let line = message.split(separator: "\n").first ?? message[...]
+    return line.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 let paths = HelperPaths.resolve()
+let label = daemonAgentLabel()
 
 if CommandLine.arguments.contains("--check") {
-    exit(checkMode(paths))
+    exit(checkMode(paths, label: label))
+}
+
+if let index = CommandLine.arguments.firstIndex(of: "--action") {
+    let action = index + 1 < CommandLine.arguments.count ? CommandLine.arguments[index + 1] : ""
+    exit(actionMode(action, paths: paths, label: label))
 }
 
 let app = NSApplication.shared
-let helper = MenuBarHelper(paths: paths)
+let helper = MenuBarHelper(paths: paths, daemonLabel: label)
 app.delegate = helper
 // No Dock icon, and the helper never takes the focus away from what the person is doing.
 app.setActivationPolicy(.accessory)

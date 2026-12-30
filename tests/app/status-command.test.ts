@@ -4,7 +4,9 @@ import { describe, expect, test } from "bun:test";
 import { runStatus } from "../../src/app/show-status";
 import { StatusFile, syncFinished } from "../../src/app/status";
 import { loadConfig, type LoadedConfig } from "../../src/config/loader";
+import { sha256 } from "../../src/sync/files";
 import { Store } from "../../src/store/store";
+import { APP_VERSION } from "../../src/version";
 import { ENV_WITH_SECRETS, MAC, MINIMAL_YAML, useTempDirs, writeConfig } from "../helpers";
 
 const T0 = "2026-12-24T10:00:00.000Z";
@@ -65,7 +67,7 @@ describe("status", () => {
       expect(out.err()).toBe("");
       expect(out.out().split("\n")).toEqual([
         `outline-sync running`,
-        `  version 0.1.0, process ${process.pid}, up 5 m`,
+        `  version ${APP_VERSION}, process ${process.pid}, up 5 m`,
         "  heartbeat  just now",
         "  last sync  2026-12-24T10:04:00.000Z (1 m ago), by startup: 2 written, 0 deleted, 0 unconfirmed, 0 errors",
         "  documents  1 tracked in 1 collection",
@@ -94,7 +96,7 @@ describe("status", () => {
     expect(runStatus(loaded, out.io, { now: () => NOW })).toBe(0);
     expect(out.out().split("\n").slice(0, 4)).toEqual([
       "outline-sync stopped",
-      "  version 0.1.0",
+      `  version ${APP_VERSION}`,
       "  last sync  2026-12-24T10:00:00.000Z (5 m ago), by interval: 3 written, 1 deleted, 0 unconfirmed, 1 errors",
       "  documents  0 tracked in 0 collections",
     ]);
@@ -117,7 +119,7 @@ describe("status", () => {
     status.update({ state: "running", pid: 4242, startedAt: T0, heartbeatAt: "2026-12-24T10:04:58.000Z" });
     const gone = capture();
     expect(runStatus(loaded, gone.io, { now: () => NOW, alive: dead })).toBe(0);
-    expect(gone.out().split("\n").slice(0, 2)).toEqual(["outline-sync error", "  version 0.1.0, process 4242 is gone, so it crashed or was killed"]);
+    expect(gone.out().split("\n").slice(0, 2)).toEqual(["outline-sync error", `  version ${APP_VERSION}, process 4242 is gone, so it crashed or was killed`]);
 
   });
 
@@ -128,7 +130,99 @@ describe("status", () => {
     status.update({ state: "running", pid: process.pid, startedAt: T0, heartbeatAt: "2026-12-24T09:30:00.000Z" });
     const out = capture();
     expect(runStatus(loaded, out.io, { now: () => NOW })).toBe(0);
-    expect(out.out().split("\n").slice(0, 2)).toEqual(["outline-sync error", `  version 0.1.0, process ${process.pid} is alive but last reported 35 m ago; it may be hung`]);
+    expect(out.out().split("\n").slice(0, 2)).toEqual(["outline-sync error", `  version ${APP_VERSION}, process ${process.pid} is alive but last reported 35 m ago; it may be hung`]);
+  });
+
+  test("a running app says whether it still runs the config file this command reads", () => {
+    const dir = tmp("config-live");
+    const loaded = setup(dir);
+    const status = new StatusFile(path.join(dir, "data", "status.json"), loaded.config.sync.rootDir, null);
+    status.update({
+      state: "running",
+      pid: process.pid,
+      startedAt: T0,
+      heartbeatAt: "2026-12-24T10:04:58.000Z",
+      configFile: loaded.configPath,
+      configSha: sha256(fs.readFileSync(loaded.configPath)),
+    });
+
+    const current = capture();
+    expect(runStatus(loaded, current.io, { now: () => NOW })).toBe(0);
+    expect(current.out()).toContain(`  config     current (${loaded.configPath})\n`);
+
+    writeConfig(dir, `${MINIMAL_YAML.replace("collection: Personal", "collection: Other")}storage:\n  sqlitePath: ./data/state.sqlite\n`);
+    const changed = capture();
+    expect(runStatus(loaded, changed.io, { now: () => NOW })).toBe(0);
+    expect(changed.out()).toContain('  config     changed since the daemon fully applied it — run "outline-sync reload"; fields that cannot apply live need a restart\n');
+
+    fs.rmSync(loaded.configPath);
+    const unreadable = capture();
+    expect(runStatus(loaded, unreadable.io, { now: () => NOW })).toBe(0);
+    expect(unreadable.out()).toContain(`  config     ${loaded.configPath} could not be read\n`);
+  });
+
+  test("a matching sha with a restart still pending is not current: the daemon runs a newer config's live fields", () => {
+    const dir = tmp("config-pending");
+    const loaded = setup(dir);
+    const status = new StatusFile(path.join(dir, "data", "status.json"), loaded.config.sync.rootDir, null);
+    status.update({
+      state: "running",
+      pid: process.pid,
+      startedAt: T0,
+      heartbeatAt: "2026-12-24T10:04:58.000Z",
+      configFile: loaded.configPath,
+      configSha: sha256(fs.readFileSync(loaded.configPath)),
+      restartPending: true,
+    });
+
+    const pending = capture();
+    expect(runStatus(loaded, pending.io, { now: () => NOW })).toBe(0);
+    expect(pending.out()).toContain('  config     changed since the daemon fully applied it — run "outline-sync reload"; fields that cannot apply live need a restart\n');
+    expect(pending.out()).not.toContain("current (");
+
+    status.update({ restartPending: false });
+    const settled = capture();
+    expect(runStatus(loaded, settled.io, { now: () => NOW })).toBe(0);
+    expect(settled.out()).toContain(`  config     current (${loaded.configPath})\n`);
+  });
+
+  test("a running app that was started from another config file over the same database is said so", () => {
+    const dir = tmp("config-other");
+    const loaded = setup(dir);
+    const other = writeConfig(dir, `${MINIMAL_YAML.replace("collection: Personal", "collection: Other")}storage:\n  sqlitePath: ./data/state.sqlite\n`, "other.yaml");
+    const status = new StatusFile(path.join(dir, "data", "status.json"), loaded.config.sync.rootDir, null);
+    status.update({
+      state: "running",
+      pid: process.pid,
+      startedAt: T0,
+      heartbeatAt: "2026-12-24T10:04:58.000Z",
+      configFile: loaded.configPath,
+      configSha: sha256(fs.readFileSync(loaded.configPath)),
+    });
+    const fromOther = loadConfig({ configPath: other, env: ENV_WITH_SECRETS, runtime: MAC, cwd: dir });
+
+    const out = capture();
+    expect(runStatus(fromOther, out.io, { now: () => NOW })).toBe(0);
+    expect(out.out()).toContain(`  config     the daemon runs ${loaded.configPath}, not ${other}\n`);
+    expect(out.out()).not.toContain("current (");
+    expect(out.out()).not.toContain("changed since");
+  });
+
+  test("an app that is not running only names the config file, and an old status file says nothing about it", () => {
+    const dir = tmp("config-stopped");
+    const loaded = setup(dir);
+    const status = new StatusFile(path.join(dir, "data", "status.json"), loaded.config.sync.rootDir, null);
+    status.update({ state: "stopped", configFile: loaded.configPath, configSha: "0".repeat(64) });
+    const out = capture();
+    expect(runStatus(loaded, out.io, { now: () => NOW })).toBe(0);
+    expect(out.out()).toContain(`  config     ${loaded.configPath}\n`);
+
+    // A status file from before the fingerprint existed leaves the line out entirely.
+    const old = new StatusFile(path.join(dir, "data", "status.json"), loaded.config.sync.rootDir, null);
+    old.update({ state: "running", pid: process.pid, startedAt: T0, heartbeatAt: "2026-12-24T10:04:58.000Z" });
+    const silent = capture();
+    expect(runStatus(loaded, silent.io, { now: () => NOW })).toBe(0);
+    expect(silent.out()).not.toContain("config     ");
   });
 
   test("a status file without a database, and a database without a status file, both print what there is", () => {

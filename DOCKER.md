@@ -144,6 +144,8 @@ Default log destination: with no `log.destination` line in the config, the app l
 
 **No manual sync while it runs.** `docker compose exec outlinesync node dist/index.js sync` is refused (`another copy of this app is already running`). The app repairs what it missed on its own, every `sync.reconcileIntervalSeconds`.
 
+**A config edit does not need a restart.** After editing the mounted `config.yaml`, tell the running app to re-read it: `docker kill --signal=HUP <container>` (or `docker exec <container> node dist/index.js reload`). The same split as on any machine holds — the `sync` settings are applied live, while `server.*`, `storage.*`, `log.*`, `outline.*` and `sync.rootDir` need the container restarted. A file that does not validate is logged and the old config keeps running.
+
 **Safe while it runs:** `status`, `doctor`, `validate`, `config show`. `docker compose run --rm outlinesync status` works during a sync.
 
 **Keep the container port at 48127, and `server.host` on a wildcard or loopback address** (`0.0.0.0` or `127.0.0.1`). The image's health check probes `127.0.0.1:48127` inside the container. Change only the host side of the port mapping.
